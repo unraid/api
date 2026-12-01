@@ -89,6 +89,31 @@ describe('emcmd', () => {
             'Stop storage before creating pool "cache".',
         ],
         [
+            'create-pool-storage-active',
+            { cmdCreatePool: 'apply', poolName: 'cold.tier' },
+            'Stop storage before creating pool "cold.tier".',
+        ],
+        [
+            'make-bootable-size',
+            { cmdMakeBootable: 'apply', poolName: 'fast~cache' },
+            'Check the reserved boot size and available drive space for pool "fast~cache" (storage slot 30).',
+        ],
+        [
+            'create-pool-storage-active',
+            { cmdCreatePool: 'apply', poolName: 'cold.tier/private' },
+            'Stop storage before creating the selected pool.',
+        ],
+        [
+            'create-pool-invalid',
+            { cmdCreatePool: 'apply', poolName: 'cold.tier.' },
+            'Check the name and slot count for the selected pool.',
+        ],
+        [
+            'create-pool-invalid',
+            { cmdCreatePool: 'apply', poolName: 'a'.repeat(41) },
+            'Check the name and slot count for the selected pool.',
+        ],
+        [
             'make-bootable-size',
             { cmdMakeBootable: 'apply', poolName: 'cache' },
             'Check the reserved boot size and available drive space for pool "cache" (storage slot 30).',

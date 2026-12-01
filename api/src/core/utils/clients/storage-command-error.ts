@@ -7,7 +7,7 @@ export class StorageCommandError extends Error {
     ): StorageCommandError | undefined {
         const pool = commands.poolName;
         const target =
-            typeof pool === 'string' && /^[a-z][a-z0-9_-]{0,39}$/.test(pool)
+            typeof pool === 'string' && /^[a-z](?:[a-z0-9~._-]{0,38}[a-z_-])?$/.test(pool)
                 ? `pool "${pool}"`
                 : 'the selected pool';
 
