@@ -3,6 +3,7 @@ import {
     Body,
     ConflictException,
     Controller,
+    ForbiddenException,
     Get,
     Post,
     ServiceUnavailableException,
@@ -14,12 +15,31 @@ import { AuthAction, Resource } from '@unraid/shared/graphql.model.js';
 import { UsePermissions } from '@unraid/shared/use-permissions.directive.js';
 import { IsBoolean, IsOptional, IsString, MaxLength } from 'class-validator';
 
+import { ManagedBackupRequestError } from './managed-backup.request.js';
 import {
     IncorrectRecoveryPhraseError,
     InvalidRecoveryPhraseError,
     ManagedBackupBusyError,
     ManagedBackupService,
+    ManagedBackupStorageClearedError,
 } from './managed-backup.service.js';
+
+function planRefusal(error: unknown): ForbiddenException | ConflictException | null {
+    if (!(error instanceof ManagedBackupRequestError)) return null;
+    if (error.reason === 'backup_not_entitled') {
+        return new ForbiddenException({
+            message: 'Backup storage is not included in your plan.',
+            reason: 'backup_not_entitled',
+        });
+    }
+    if (error.reason === 'backup_owner_mismatch') {
+        return new ConflictException({
+            message: 'The backup storage for this server belongs to another Unraid account.',
+            reason: 'backup_owner_mismatch',
+        });
+    }
+    return null;
+}
 
 class ManagedBackupSetupInput {
     @IsOptional()
@@ -70,10 +90,40 @@ export class ManagedBackupController {
             if (error instanceof IncorrectRecoveryPhraseError) {
                 throw new BadRequestException('Recovery phrase is incorrect for the existing backup.');
             }
+            const refusal = planRefusal(error);
+            if (refusal) throw refusal;
             throw new ServiceUnavailableException(
                 'Managed backup could not be prepared. Check your Connect plan and try again.'
             );
         }
+    }
+
+    @Post('/reconnect')
+    @UsePermissions({ action: AuthAction.UPDATE_ANY, resource: Resource.FLASH })
+    async reconnect(): Promise<unknown> {
+        try {
+            return await this.backup.reconnect();
+        } catch (error) {
+            if (error instanceof ManagedBackupBusyError) {
+                throw new ConflictException('Wait for the current backup to finish before reconnecting');
+            }
+            if (error instanceof ManagedBackupStorageClearedError) {
+                throw new ConflictException({
+                    message:
+                        'The backup storage this server used was cleared. Set it up again with a new recovery phrase.',
+                    reason: 'storage_cleared',
+                });
+            }
+            const refusal = planRefusal(error);
+            if (refusal) throw refusal;
+            throw new ServiceUnavailableException('Backup storage could not be reconnected');
+        }
+    }
+
+    @Post('/free-space')
+    @UsePermissions({ action: AuthAction.UPDATE_ANY, resource: Resource.FLASH })
+    freeSpace() {
+        return this.backup.startFreeSpace();
     }
 
     @Post('/run')

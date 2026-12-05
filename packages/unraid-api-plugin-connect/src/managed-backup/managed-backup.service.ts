@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { OnEvent } from '@nestjs/event-emitter';
 import { Cron } from '@nestjs/schedule';
@@ -9,12 +9,19 @@ import { execa } from 'execa';
 
 import { ConnectConfigPersister } from '../config/config.persistence.js';
 import { EVENTS } from '../helper/nest-tokens.js';
-import { controlPlaneOrigin, requestControlPlane } from '../tunnel/control-plane.js';
+import { controlPlaneOrigin } from '../tunnel/control-plane.js';
+import { ManagedBackupRequestError, requestManagedBackup } from './managed-backup.request.js';
+import { ManagedBackupErrorKind, ResticError, runRestic } from './managed-backup.restic.js';
 import {
     MANAGED_BACKUP_JOB_ID,
     MANAGED_BACKUP_TARGET_ID,
     MANAGED_BACKUP_TARGET_NAME,
+    ManagedBackupErrorDetail,
     ManagedBackupJob,
+    ManagedBackupPhaseResult,
+    ManagedBackupRun,
+    ManagedBackupRunError,
+    ManagedBackupRunPhase,
     ManagedBackupState,
     ManagedBackupStore,
     ManagedBackupTarget,
@@ -54,6 +61,35 @@ interface RepositoryStateResponse {
         usedBytes: number;
         objectCount: number;
     } | null;
+    credentialGeneration?: number | null;
+}
+
+type UsageResult =
+    | { state: 'current'; value: UsageResponse }
+    | { state: 'unavailable'; reason: 'not_entitled' | 'owner_mismatch' | null };
+
+export type ManagedBackupPanelState =
+    | 'signed_out'
+    | 'unavailable'
+    | 'not_included'
+    | 'available'
+    | 'backup_found'
+    | 'configured'
+    | 'reconnect_required'
+    | 'storage_cleared';
+
+interface RunContext {
+    target: ManagedBackupTarget;
+    env: Record<string, string>;
+    job: ManagedBackupJob;
+    phases: ManagedBackupPhaseResult[];
+}
+
+interface RunFailure {
+    phase: ManagedBackupRunPhase;
+    kind: ManagedBackupErrorKind;
+    detail: ManagedBackupErrorDetail | null;
+    exitCode: number | null;
 }
 
 interface ResticKey {
@@ -83,6 +119,45 @@ interface PendingRecoveryKey extends Record<string, unknown> {
 const managedBackupProvider = 'Elixir.ConnectPlugin.ManagedBackupProvider';
 const recoveryKeyLabelPrefix = 'unraid-managed-recovery:';
 const machineKeyLabelPrefix = 'unraid-managed-machine:';
+
+/**
+ * Share of the quota above which a run frees space before it backs up and
+ * prunes without repacking. The usage report carries no warning threshold.
+ */
+export const MANAGED_BACKUP_NEAR_LIMIT_RATIO = 0.9;
+
+const notifiedKinds: ManagedBackupErrorKind[] = [
+    'quota',
+    'auth',
+    'plan_inactive',
+    'owner_mismatch',
+    'storage_cleared',
+];
+
+const accountClearAdvice = 'clear the stored backups from your Unraid account or upgrade your plan';
+
+function failureDescription(failure: RunFailure): string {
+    switch (failure.kind) {
+        case 'quota':
+            return failure.detail === 'still_full'
+                ? `Backup storage is full. Older backups were removed, but there is still not enough space. To continue, ${accountClearAdvice}.`
+                : `Backup storage is full and this server cannot free space itself. To continue, ${accountClearAdvice}.`;
+        case 'plan_inactive':
+            return 'Backup storage is not included in your plan.';
+        case 'owner_mismatch':
+            return 'The backup storage for this server belongs to another Unraid account.';
+        case 'storage_cleared':
+            return 'The backup storage this server used was cleared. Backups to Connect fail until you set it up again with a new recovery phrase.';
+        case 'auth':
+            return 'This server lost its access to its backup storage. Backups to Connect fail until you reconnect. The stored backups were kept.';
+        case 'locked':
+            return 'The backup repository is locked by another operation.';
+        case 'network':
+            return 'Connect backup storage could not be reached.';
+        default:
+            return 'Restic reported an error.';
+    }
+}
 
 const flashExcludePresets: Record<string, string[]> = {
     system_images: ['bzimage', 'bzroot', 'bzroot-gui', 'bzfirmware', 'bzmodules'],
@@ -117,6 +192,8 @@ const flashExcludePresets: Record<string, string[]> = {
 export class InvalidRecoveryPhraseError extends Error {}
 export class IncorrectRecoveryPhraseError extends Error {}
 export class ManagedBackupBusyError extends Error {}
+export class ManagedBackupStorageClearedError extends Error {}
+export class ManagedBackupNotConfiguredError extends Error {}
 
 export function recoveryPhraseIsUsable(phrase: string): boolean {
     const byteLength = new TextEncoder().encode(phrase).byteLength;
@@ -130,6 +207,7 @@ export function recoveryPhraseIsUsable(phrase: string): boolean {
 
 @Injectable()
 export class ManagedBackupService {
+    private readonly logger = new Logger(ManagedBackupService.name);
     private queue: Promise<unknown> = Promise.resolve();
     private running = false;
 
@@ -145,13 +223,15 @@ export class ManagedBackupService {
         if (!coreOwnsBackup && Number.isSafeInteger(pendingState.pending_generation)) {
             await this.serial(() => this.reconcilePending()).catch(() => undefined);
         }
-        const [state, job, usage, legacyMigrationPending, repositoryConfigured] = await Promise.all([
-            this.store.loadState(),
-            this.store.loadInitialJob(),
-            this.loadUsage(),
-            this.legacyMigrationPending(),
-            this.store.isCoreReady(),
-        ]);
+        const [state, job, usage, legacyMigrationPending, repositoryConfigured, runState] =
+            await Promise.all([
+                this.store.loadState(),
+                this.store.loadInitialJob(),
+                this.loadUsage(),
+                this.legacyMigrationPending(),
+                this.store.isCoreReady(),
+                this.store.loadRunState().catch(() => ({})),
+            ]);
         const repositoryState = repositoryConfigured ? await this.loadRepositoryState() : null;
         const currentRepositoryMatches =
             repositoryState === null || repositoryState.current?.repositoryId === state.repository_id;
@@ -166,6 +246,9 @@ export class ManagedBackupService {
         return {
             schemaVersion: 1,
             signedIn,
+            state: panelState(signedIn, usage, repositoryConfigured, repositoryState, state),
+            storage: storageLevel(usage),
+            lastRun: 'last_run' in runState ? (runState.last_run ?? null) : null,
             configured: effectiveRepositoryConfigured && Boolean(job),
             repositoryConfigured: effectiveRepositoryConfigured,
             repositoryInitialized,
@@ -250,27 +333,7 @@ export class ManagedBackupService {
                 pending_recovery_key: undefined,
             });
 
-            const staged: StagedManagedBackup = {
-                schema_version: 2,
-                provider_module: managedBackupProvider,
-                repository_spec: this.repositorySpec(),
-                generation: repository.generation,
-                repository_id: repository.repositoryId,
-                quota_bytes: repository.quotaBytes,
-                target_created: created,
-                machine_password: machinePassword,
-                target,
-                transport_username: repository.username,
-                transport_password: repository.password,
-            };
-            await this.store.saveStaging(staged);
-            await this.store.saveState({
-                ...(await this.store.loadState()),
-                setup_complete: false,
-                pending_generation: repository.generation,
-                pending_repository_id: repository.repositoryId,
-            });
-            await this.reconcilePending();
+            await this.publishCredential(repository, target, created, machinePassword);
             const job = await this.store.ensureInitialJob();
             await this.retireLegacyFlashBackup().catch(() => undefined);
             return {
@@ -282,6 +345,86 @@ export class ManagedBackupService {
                 targetCreated: created,
             };
         });
+    }
+
+    /**
+     * Stores a newly provisioned transport credential and confirms it with the
+     * gateway. A crash between the steps is resumed by reconcilePending.
+     */
+    private async publishCredential(
+        repository: ProvisionedRepository,
+        target: ManagedBackupTarget,
+        created: boolean,
+        machinePassword: string
+    ): Promise<void> {
+        const staged: StagedManagedBackup = {
+            schema_version: 2,
+            provider_module: managedBackupProvider,
+            repository_spec: this.repositorySpec(),
+            generation: repository.generation,
+            repository_id: repository.repositoryId,
+            quota_bytes: repository.quotaBytes,
+            target_created: created,
+            machine_password: machinePassword,
+            target,
+            transport_username: repository.username,
+            transport_password: repository.password,
+        };
+        await this.store.saveStaging(staged);
+        await this.store.saveState({
+            ...(await this.store.loadState()),
+            setup_complete: false,
+            pending_generation: repository.generation,
+            pending_repository_id: repository.repositoryId,
+        });
+        await this.reconcilePending();
+    }
+
+    /**
+     * Gets a new transport credential for the repository this server is already
+     * set up for. The Restic machine key is stored on this server, so no
+     * recovery phrase is needed and the current phrase keeps working.
+     */
+    async reconnect(): Promise<{ schemaVersion: 1; repositoryId: string }> {
+        if (this.running) throw new ManagedBackupBusyError();
+        return this.serial(async () => {
+            if (this.running) throw new ManagedBackupBusyError();
+            const loaded = await this.store.loadManagedTarget();
+            if (!(await this.store.isCoreReady()) || !loaded) {
+                throw new ManagedBackupNotConfiguredError();
+            }
+            const state = await this.store.loadState();
+            const repository = validateProvisionedRepository(
+                await this.request('/backup/v1/provision', 'POST')
+            );
+            if (repository.repositoryId !== state.repository_id) {
+                throw new ManagedBackupStorageClearedError();
+            }
+            const { target, created } = await this.store.buildTarget(
+                repository.repositoryUrl,
+                repository.username
+            );
+            const resticRepositoryId = await this.readResticRepositoryId(
+                target,
+                this.resticEnv(target, repository.password)
+            ).catch(() => null);
+            if (resticRepositoryId !== state.restic_repository_id) {
+                throw new ManagedBackupStorageClearedError();
+            }
+            await this.publishCredential(repository, target, created, loaded.machinePassword);
+            return { schemaVersion: 1, repositoryId: repository.repositoryId };
+        });
+    }
+
+    startFreeSpace(): { started: boolean } {
+        if (this.running) return { started: false };
+        this.running = true;
+        void this.serial(() => this.runFreeSpace())
+            .catch(() => undefined)
+            .finally(() => {
+                this.running = false;
+            });
+        return { started: true };
     }
 
     startBackup(mode: 'manual' | 'scheduled' = 'manual'): { started: boolean } {
@@ -481,38 +624,275 @@ export class ManagedBackupService {
         if (!(await this.store.isCoreReady()) || !job?.enabled || !loaded) {
             throw new Error('Managed flash backup is not configured');
         }
-        try {
-            const env = this.resticEnv(loaded.target, loaded.transportPassword);
-            const tags = [`job:${job.id}`, 'source:flash'];
-            if (
-                typeof job.name === 'string' &&
-                job.name.trim() &&
-                Buffer.byteLength(job.name, 'utf8') <= 256
-            ) {
-                tags.splice(1, 0, `backup-name:${Buffer.from(job.name, 'utf8').toString('base64url')}`);
-            }
-            const backupArgs = ['backup', '--repo', loaded.target.uri, '--json'];
-            for (const tag of tags) backupArgs.push('--tag', tag);
-            for (const pattern of jobExcludePatterns(job)) backupArgs.push('--exclude', pattern);
-            backupArgs.push(...job.flags.filter((flag) => typeof flag === 'string'));
-            backupArgs.push(
-                typeof job.source_config.path === 'string' ? job.source_config.path : '/boot'
-            );
-            await this.runRestic(backupArgs, env);
+        const startedAt = new Date().toISOString();
+        const context: RunContext = {
+            target: loaded.target,
+            env: this.resticEnv(loaded.target, loaded.transportPassword),
+            job,
+            phases: [],
+        };
+        let freedSpace = false;
+        const finish = async (failure: RunFailure | null, maintenance: RunFailure | null = null) => {
+            await this.store.recordJobRun(failure ? 'failed' : 'success').catch(() => undefined);
+            await this.recordRun({
+                mode,
+                started_at: startedAt,
+                finished_at: new Date().toISOString(),
+                status: failure ? 'failed' : 'success',
+                freed_space: freedSpace,
+                error: failure ? runError(failure) : null,
+                maintenance_error: maintenance ? runError(maintenance) : null,
+                phases: context.phases,
+            });
+            if (failure) throw new Error('Managed flash backup failed');
+        };
 
-            if (loaded.target.auto_unlock) {
-                await this.runRestic(['unlock', '--repo', loaded.target.uri], env).catch(
+        const usage = await this.loadUsage();
+        const refused = await this.preflight(usage);
+        if (refused) {
+            context.phases.push({
+                phase: 'preflight',
+                status: 'failed',
+                kind: refused.kind,
+                exit_code: null,
+            });
+            this.logger.warn(`Managed backup was not started: ${failureDescription(refused)}`);
+            return finish(refused);
+        }
+
+        let tight = nearLimit(usage);
+        if (tight) {
+            const recovery = await this.freeSpace(context);
+            freedSpace = true;
+            if (recovery?.kind === 'quota') {
+                return finish({ ...recovery, detail: 'cannot_free_space' });
+            }
+        }
+
+        const backupArgs = this.backupArgs(context);
+        let failure = await this.phase(context, 'backup', backupArgs);
+        if (failure?.kind === 'locked') {
+            await this.phase(context, 'unlock', ['unlock', '--repo', context.target.uri]);
+            failure = await this.phase(context, 'backup_retry', backupArgs);
+            if (failure?.kind === 'locked') failure = { ...failure, detail: 'stale_lock' };
+        }
+        if (failure?.kind === 'quota') {
+            tight = true;
+            const retry = !freedSpace;
+            const recovery = await this.freeSpace(context);
+            freedSpace = true;
+            if (recovery) {
+                return finish({
+                    ...failure,
+                    detail: recovery.kind === 'quota' ? 'cannot_free_space' : 'still_full',
+                });
+            }
+            failure = retry
+                ? await this.phase(context, 'backup_retry', backupArgs)
+                : { ...failure, detail: 'still_full' };
+            if (failure?.kind === 'quota') failure = { ...failure, detail: 'still_full' };
+        }
+        if (failure) return finish(failure);
+
+        if (context.target.auto_unlock) {
+            await this.phase(context, 'unlock', ['unlock', '--repo', context.target.uri]);
+        }
+        return finish(null, await this.maintain(context, tight));
+    }
+
+    private async runFreeSpace(): Promise<void> {
+        const job = await this.store.loadInitialJob();
+        const loaded = await this.store.loadManagedTarget();
+        if (!(await this.store.isCoreReady()) || !job || !loaded) {
+            throw new Error('Managed flash backup is not configured');
+        }
+        const startedAt = new Date().toISOString();
+        const context: RunContext = {
+            target: loaded.target,
+            env: this.resticEnv(loaded.target, loaded.transportPassword),
+            job,
+            phases: [],
+        };
+        const recovery = await this.freeSpace(context);
+        const failure: RunFailure | null =
+            recovery?.kind === 'quota' ? { ...recovery, detail: 'cannot_free_space' } : recovery;
+        await this.recordRun({
+            mode: 'free_space',
+            started_at: startedAt,
+            finished_at: new Date().toISOString(),
+            status: failure ? 'failed' : 'success',
+            freed_space: true,
+            error: failure ? runError(failure) : null,
+            maintenance_error: null,
+            phases: context.phases,
+        });
+        if (failure) throw new Error('Managed flash backup could not free space');
+    }
+
+    /**
+     * Refuses a run that the gateway is known to reject. A failed status read
+     * refuses nothing: Restic then reports what the gateway says.
+     */
+    private async preflight(usage: UsageResult): Promise<RunFailure | null> {
+        const refusal = (kind: ManagedBackupErrorKind, detail: ManagedBackupErrorDetail | null = null) =>
+            ({ phase: 'preflight', kind, detail, exitCode: null }) satisfies RunFailure;
+        if (usage.state === 'unavailable' && usage.reason === 'owner_mismatch') {
+            return refusal('owner_mismatch');
+        }
+        if (usage.state === 'current' && usage.value.quotaBytes === 0) return refusal('plan_inactive');
+        const repositoryState = await this.loadRepositoryState();
+        if (!repositoryState) return null;
+        const state = await this.store.loadState();
+        if (repositoryState.current?.repositoryId !== state.repository_id) {
+            return refusal('storage_cleared');
+        }
+        if (repositoryState.credentialGeneration === null) {
+            return refusal('auth', 'reconnect_required');
+        }
+        return null;
+    }
+
+    private backupArgs(context: RunContext): string[] {
+        const { job, target } = context;
+        const tags = [`job:${job.id}`, 'source:flash'];
+        if (
+            typeof job.name === 'string' &&
+            job.name.trim() &&
+            Buffer.byteLength(job.name, 'utf8') <= 256
+        ) {
+            tags.splice(1, 0, `backup-name:${Buffer.from(job.name, 'utf8').toString('base64url')}`);
+        }
+        const args = ['backup', '--repo', target.uri, '--json'];
+        for (const tag of tags) args.push('--tag', tag);
+        for (const pattern of jobExcludePatterns(job)) args.push('--exclude', pattern);
+        args.push(...job.flags.filter((flag) => typeof flag === 'string'));
+        args.push(typeof job.source_config.path === 'string' ? job.source_config.path : '/boot');
+        return args;
+    }
+
+    private forgetArgs(context: RunContext): string[] {
+        const args = ['forget', '--repo', context.target.uri, '--json'];
+        appendRetention(args, context.job.retention);
+        args.push('--tag', `job:${context.job.id}`);
+        return args;
+    }
+
+    private pruneWithoutRepackArgs(context: RunContext): string[] {
+        return ['prune', '--repo', context.target.uri, '--max-repack-size', '0'];
+    }
+
+    /**
+     * Removes snapshots outside the retention policy and the packs nothing
+     * uses. It writes only Restic metadata, which the gateway allows above the
+     * quota, so it works on a full repository. Repacking would write pack data.
+     */
+    private async freeSpace(context: RunContext): Promise<RunFailure | null> {
+        await this.phase(context, 'recovery_unlock', ['unlock', '--repo', context.target.uri]);
+        return (
+            (await this.phase(context, 'recovery_forget', this.forgetArgs(context))) ??
+            (await this.phase(context, 'recovery_prune', this.pruneWithoutRepackArgs(context)))
+        );
+    }
+
+    private async maintain(context: RunContext, tight: boolean): Promise<RunFailure | null> {
+        if (tight) {
+            return (
+                (await this.phase(context, 'forget', this.forgetArgs(context))) ??
+                (await this.phase(context, 'prune', this.pruneWithoutRepackArgs(context)))
+            );
+        }
+        const failure = await this.phase(context, 'forget_prune', [
+            ...this.forgetArgs(context),
+            '--prune',
+        ]);
+        if (failure?.kind !== 'quota') return failure;
+        return (await this.phase(context, 'prune', this.pruneWithoutRepackArgs(context))) ?? null;
+    }
+
+    private async phase(
+        context: RunContext,
+        phase: ManagedBackupRunPhase,
+        args: string[]
+    ): Promise<RunFailure | null> {
+        try {
+            await this.runRestic(args, context.env);
+            context.phases.push({ phase, status: 'success', kind: null, exit_code: null });
+            return null;
+        } catch (error) {
+            const failure =
+                error instanceof ResticError ? error : new ResticError('unknown', null, '', false);
+            context.phases.push({
+                phase,
+                status: 'failed',
+                kind: failure.kind,
+                exit_code: failure.exitCode,
+            });
+            this.logger.warn(
+                `Managed backup ${phase} failed (${failure.kind}, exit code ${failure.exitCode ?? 'none'}): ${failure.stderr.trim() || 'no output'}`
+            );
+            if (failure.forced) {
+                this.logger.warn('Restic did not stop on SIGTERM and was killed; removing its lock');
+                await this.runRestic(['unlock', '--repo', context.target.uri], context.env).catch(
                     () => undefined
                 );
             }
-            const retentionArgs = ['forget', '--repo', loaded.target.uri, '--json'];
-            appendRetention(retentionArgs, job.retention);
-            retentionArgs.push('--tag', `job:${job.id}`, '--prune');
-            await this.runRestic(retentionArgs, env);
-            await this.store.recordJobRun('success');
+            return { phase, kind: failure.kind, detail: null, exitCode: failure.exitCode };
+        }
+    }
+
+    private async recordRun(run: ManagedBackupRun): Promise<void> {
+        const previous = await this.store.loadRunState().catch(() => ({}));
+        const previouslyNotified = 'notified_kind' in previous ? (previous.notified_kind ?? null) : null;
+        const kind = run.error?.kind ?? null;
+        let notifiedKind =
+            run.status === 'success' && run.mode !== 'free_space' ? null : previouslyNotified;
+        if (
+            run.error &&
+            kind &&
+            run.mode !== 'free_space' &&
+            notifiedKinds.includes(kind) &&
+            kind !== previouslyNotified
+        ) {
+            if (await this.notifyFailure(run.error)) notifiedKind = kind;
+        }
+        if (run.error) {
+            this.logger.error(
+                `Managed flash backup failed in ${run.error.phase} (${run.error.kind}): ${failureDescription(
+                    { ...run.error, exitCode: run.error.exit_code }
+                )}`
+            );
+        } else if (run.maintenance_error) {
+            this.logger.warn(
+                `Managed flash backup completed, but ${run.maintenance_error.phase} failed (${run.maintenance_error.kind})`
+            );
+        }
+        await this.store
+            .saveRunState({ schema_version: 1, last_run: run, notified_kind: notifiedKind })
+            .catch(() => undefined);
+    }
+
+    private async notifyFailure(error: ManagedBackupRunError): Promise<boolean> {
+        try {
+            await execa(
+                this.config.get<string>('CONNECT_NOTIFY_COMMAND') ??
+                    '/usr/local/emhttp/webGui/scripts/notify',
+                [
+                    '-e',
+                    'Unraid Connect',
+                    '-s',
+                    'Flash backup failed',
+                    '-d',
+                    failureDescription({ ...error, exitCode: error.exit_code }),
+                    '-i',
+                    'warning',
+                    '-l',
+                    '/Settings/ConnectTunnel',
+                    '-x',
+                ]
+            );
+            return true;
         } catch {
-            await this.store.recordJobRun('failed');
-            throw new Error('Managed flash backup failed');
+            return false;
         }
     }
 
@@ -951,28 +1331,31 @@ export class ManagedBackupService {
         return locks.filter((lock): lock is ManagedBackupLock => lock !== null);
     }
 
-    private async runRestic(args: string[], env: Record<string, string>): Promise<string> {
-        try {
-            const result = await execa(
-                this.config.get<string>('CONNECT_RESTIC_PATH') ?? '/usr/local/bin/restic',
-                args,
-                { env }
-            );
-            return result.stdout;
-        } catch {
-            throw new Error('Restic operation failed');
-        }
+    private runRestic(args: string[], env: Record<string, string>): Promise<string> {
+        return runRestic(
+            this.config.get<string>('CONNECT_RESTIC_PATH') ?? '/usr/local/bin/restic',
+            args,
+            env,
+            this.config.get<number>('CONNECT_RESTIC_TERMINATE_GRACE_MS')
+        );
     }
 
-    private async loadUsage(): Promise<
-        { state: 'current'; value: UsageResponse } | { state: 'unavailable' }
-    > {
-        if (!this.connect.getConfig().apikey) return { state: 'unavailable' };
+    private async loadUsage(): Promise<UsageResult> {
+        if (!this.connect.getConfig().apikey) return { state: 'unavailable', reason: null };
         try {
             const usage = validateUsage(await this.request('/backup/v1/usage', 'GET'));
             return { state: 'current', value: usage };
-        } catch {
-            return { state: 'unavailable' };
+        } catch (error) {
+            const reason = error instanceof ManagedBackupRequestError ? error.reason : null;
+            return {
+                state: 'unavailable',
+                reason:
+                    reason === 'backup_owner_mismatch'
+                        ? 'owner_mismatch'
+                        : reason === 'backup_not_entitled'
+                          ? 'not_entitled'
+                          : null,
+            };
         }
     }
 
@@ -986,7 +1369,7 @@ export class ManagedBackupService {
     }
 
     private request(path: string, method: 'GET' | 'POST', body: object = {}): Promise<unknown> {
-        return requestControlPlane(
+        return requestManagedBackup(
             this.config.get<string>('CONNECT_CONTROL_PLANE_URL') ?? '',
             this.connect.getConfig().apikey,
             path,
@@ -1035,7 +1418,12 @@ function validateRepositoryState(value: unknown): RepositoryStateResponse {
                 value.current.archivedAt !== null ||
                 value.current.deleteAfter !== null ||
                 !Number.isSafeInteger(value.current.usedBytes) ||
-                !Number.isSafeInteger(value.current.objectCount)))
+                !Number.isSafeInteger(value.current.objectCount))) ||
+        !(
+            value.credentialGeneration === undefined ||
+            value.credentialGeneration === null ||
+            Number.isSafeInteger(value.credentialGeneration)
+        )
     ) {
         throw new Error('Invalid backup repository state');
     }
@@ -1056,6 +1444,55 @@ function validateUsage(value: unknown): UsageResponse {
         throw new Error('Invalid backup usage');
     }
     return value as unknown as UsageResponse;
+}
+
+function runError(failure: RunFailure): ManagedBackupRunError {
+    return {
+        phase: failure.phase,
+        kind: failure.kind,
+        detail: failure.detail,
+        exit_code: failure.exitCode,
+    };
+}
+
+function nearLimit(usage: UsageResult): boolean {
+    return (
+        usage.state === 'current' &&
+        usage.value.quotaBytes > 0 &&
+        usage.value.usedBytes >= usage.value.quotaBytes * MANAGED_BACKUP_NEAR_LIMIT_RATIO
+    );
+}
+
+function storageLevel(usage: UsageResult): { level: 'ok' | 'warning' | 'full'; percent: number } | null {
+    if (usage.state !== 'current' || usage.value.quotaBytes <= 0) return null;
+    const { usedBytes, quotaBytes } = usage.value;
+    const percent = Math.min(100, Math.floor((usedBytes / quotaBytes) * 100));
+    if (usedBytes >= quotaBytes) return { level: 'full', percent: 100 };
+    return { level: nearLimit(usage) ? 'warning' : 'ok', percent };
+}
+
+/**
+ * The state the panel shows, matching the Unraid 8 Connect plugin. A failed
+ * or missing status read never downgrades a server that is set up.
+ */
+function panelState(
+    signedIn: boolean,
+    usage: UsageResult,
+    locallyConfigured: boolean,
+    repositoryState: RepositoryStateResponse | null,
+    state: ManagedBackupState
+): ManagedBackupPanelState {
+    if (!signedIn) return 'signed_out';
+    if (usage.state === 'current' && usage.value.quotaBytes === 0) return 'not_included';
+    if (locallyConfigured) {
+        if (repositoryState && repositoryState.current?.repositoryId !== state.repository_id) {
+            return 'storage_cleared';
+        }
+        if (repositoryState?.credentialGeneration === null) return 'reconnect_required';
+        return 'configured';
+    }
+    if (usage.state === 'unavailable') return 'unavailable';
+    return usage.value.objectCount > 0 ? 'backup_found' : 'available';
 }
 
 function nonNegativeInteger(value: unknown): boolean {

@@ -4,6 +4,8 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID }
 import { chmod, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
+import type { ManagedBackupErrorKind } from './managed-backup.restic.js';
+
 export const MANAGED_BACKUP_TARGET_ID = '8ca41aac-f15c-4eca-a1bd-5d55bf80322c';
 export const MANAGED_BACKUP_JOB_ID = 'f3a9d870-146c-4f9e-b078-5bb0d9f20d0c';
 export const MANAGED_BACKUP_STAGING_ID = 'b4afdd5b-cc20-4276-a37f-0d86b064ff44';
@@ -37,6 +39,55 @@ export interface LegacyFlashState extends JsonObject {
     schema_version?: 1;
     job_created_at?: string;
     job_id?: string;
+}
+
+export type ManagedBackupRunPhase =
+    | 'preflight'
+    | 'recovery_unlock'
+    | 'recovery_forget'
+    | 'recovery_prune'
+    | 'backup'
+    | 'backup_retry'
+    | 'unlock'
+    | 'forget'
+    | 'forget_prune'
+    | 'prune';
+
+export type ManagedBackupErrorDetail =
+    | 'cannot_free_space'
+    | 'still_full'
+    | 'reconnect_required'
+    | 'stale_lock';
+
+export interface ManagedBackupRunError extends JsonObject {
+    phase: ManagedBackupRunPhase;
+    kind: ManagedBackupErrorKind;
+    detail: ManagedBackupErrorDetail | null;
+    exit_code: number | null;
+}
+
+export interface ManagedBackupPhaseResult extends JsonObject {
+    phase: ManagedBackupRunPhase;
+    status: 'success' | 'failed';
+    kind: ManagedBackupErrorKind | null;
+    exit_code: number | null;
+}
+
+export interface ManagedBackupRun extends JsonObject {
+    mode: 'manual' | 'scheduled' | 'free_space';
+    started_at: string;
+    finished_at: string;
+    status: 'success' | 'failed';
+    freed_space: boolean;
+    error: ManagedBackupRunError | null;
+    maintenance_error: ManagedBackupRunError | null;
+    phases: ManagedBackupPhaseResult[];
+}
+
+export interface ManagedBackupRunState extends JsonObject {
+    schema_version?: 1;
+    last_run?: ManagedBackupRun;
+    notified_kind?: ManagedBackupErrorKind | null;
 }
 
 export interface ManagedBackupTarget extends JsonObject {
@@ -150,6 +201,14 @@ export class ManagedBackupStore {
 
     async saveLegacyFlashState(state: LegacyFlashState): Promise<void> {
         await this.writeJson(join(this.legacyFlashDir, 'state.json'), state);
+    }
+
+    async loadRunState(): Promise<ManagedBackupRunState> {
+        return this.readObject(join(this.legacyFlashDir, 'run-state.json'), {});
+    }
+
+    async saveRunState(state: ManagedBackupRunState): Promise<void> {
+        await this.writeJson(join(this.legacyFlashDir, 'run-state.json'), state);
     }
 
     async loadOrCreateMachinePassword(): Promise<string> {

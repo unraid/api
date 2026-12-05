@@ -1,4 +1,5 @@
 import { ConfigService } from '@nestjs/config';
+import { EventEmitter } from 'node:events';
 import { access, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -6,16 +7,33 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ConnectConfigPersister } from '../config/config.persistence.js';
+import { ManagedBackupRequestError } from './managed-backup.request.js';
+import { classifyResticFailure } from './managed-backup.restic.js';
 import {
     cronMatches,
     IncorrectRecoveryPhraseError,
     ManagedBackupService,
+    ManagedBackupStorageClearedError,
     recoveryPhraseIsUsable,
 } from './managed-backup.service.js';
 import { ManagedBackupStore } from './managed-backup.store.js';
 
 const execaMock = vi.hoisted(() => vi.fn());
 vi.mock('execa', () => ({ execa: execaMock }));
+
+const quotaRefusal =
+    'Save(<lock/0123456789>) failed: unexpected HTTP response (507): 507 Insufficient Storage';
+
+type ResticOutcome =
+    | { type: 'exit'; exitCode: number; stderr: string }
+    | { type: 'quota'; ignoreSigterm?: boolean };
+
+interface ScriptedOutcome {
+    command: string;
+    matches?: (args: string[]) => boolean;
+    outcome: ResticOutcome;
+    times: number;
+}
 
 describe('managed backup service', () => {
     let directory: string;
@@ -41,6 +59,12 @@ describe('managed backup service', () => {
     let recoveryKeyRemovalFailures: number;
     let recoveryPhrases: Map<string, string>;
     let backupGate: Promise<void> | null;
+    let script: ScriptedOutcome[];
+    let signals: string[];
+    let usedBytes: number;
+    let quotaBytes: number;
+    let credentialGeneration: number | null | undefined;
+    let refusal: { status: number; body: object } | null;
     let resticLocks: Array<{
         id: string;
         time: string;
@@ -67,6 +91,12 @@ describe('managed backup service', () => {
         recoveryKeyRemovalFailures = 0;
         recoveryPhrases = new Map();
         backupGate = null;
+        script = [];
+        signals = [];
+        usedBytes = 100;
+        quotaBytes = 10_000_000_000;
+        credentialGeneration = undefined;
+        refusal = null;
         resticLocks = [];
         migrationMarker = join(directory, 'migration-pending');
         migrationCompleteMarker = join(directory, 'migration-complete');
@@ -87,116 +117,160 @@ describe('managed backup service', () => {
             CONNECT_UNRAID_VERSION_PATH: unraidVersionPath,
             CONNECT_UNRAID_PLUGIN_DIR: unraidPluginDir,
             CONNECT_MANAGED_BACKUP_RUNTIME_DIR: managedBackupRuntimeDir,
+            CONNECT_NOTIFY_COMMAND: '/test/notify',
+            CONNECT_RESTIC_TERMINATE_GRACE_MS: 20,
         });
         store = new ManagedBackupStore(config);
         const connect = {
             getConfig: () => ({ apikey: 'server-key' }),
         } as ConnectConfigPersister;
         service = new ManagedBackupService(config, connect, store);
-        execaMock.mockImplementation(
-            async (_path, args: string[], options?: { env?: Record<string, string> }) => {
-                if (_path === '/test/rc.flash_backup' && legacyRetirementFailures > 0) {
-                    legacyRetirementFailures -= 1;
-                    throw new Error('retirement failed');
-                }
-                if (args[0] === 'cat' && args[1] === 'config') {
-                    if (!repositoryExists) throw new Error('repository does not exist');
-                    const passwordPath = options?.env?.RESTIC_PASSWORD_FILE;
-                    if (passwordPath?.includes('/recovery-')) {
-                        const phrase = await readFile(passwordPath, 'utf8');
-                        if (![...recoveryPhrases.values()].includes(phrase)) {
-                            throw new Error('wrong password');
-                        }
-                    } else if (!machinePasswordWorks) {
+        const scripted = (path: string, args: string[]) => {
+            if (path !== '/usr/local/bin/restic') return null;
+            const entry = script.find(
+                (candidate) =>
+                    candidate.times > 0 &&
+                    candidate.command === args[0] &&
+                    (candidate.matches?.(args) ?? true)
+            );
+            if (!entry) return null;
+            entry.times -= 1;
+            const { outcome } = entry;
+            if (outcome.type === 'exit') {
+                return Promise.resolve({
+                    failed: true,
+                    exitCode: outcome.exitCode,
+                    stderr: outcome.stderr,
+                    stdout: '',
+                });
+            }
+            const stderr = new EventEmitter();
+            let finish!: (result: object) => void;
+            const result = new Promise<object>((resolve) => {
+                finish = resolve;
+            });
+            setTimeout(() => stderr.emit('data', Buffer.from(`${quotaRefusal}\n`)), 0);
+            return Object.assign(result, {
+                stderr,
+                kill: (signal: string) => {
+                    signals.push(signal);
+                    if (signal === 'SIGKILL' || !outcome.ignoreSigterm) {
+                        finish({ failed: true, isTerminated: true, stderr: quotaRefusal, stdout: '' });
+                    }
+                    return true;
+                },
+            });
+        };
+        const respond = async (
+            _path: string,
+            args: string[],
+            options?: { env?: Record<string, string> }
+        ) => {
+            if (_path === '/test/rc.flash_backup' && legacyRetirementFailures > 0) {
+                legacyRetirementFailures -= 1;
+                throw new Error('retirement failed');
+            }
+            if (args[0] === 'cat' && args[1] === 'config') {
+                if (!repositoryExists) throw new Error('repository does not exist');
+                const passwordPath = options?.env?.RESTIC_PASSWORD_FILE;
+                if (passwordPath?.includes('/recovery-')) {
+                    const phrase = await readFile(passwordPath, 'utf8');
+                    if (![...recoveryPhrases.values()].includes(phrase)) {
                         throw new Error('wrong password');
                     }
-                    return { stdout: JSON.stringify({ id: resticRepositoryId, version: 2 }) };
+                } else if (!machinePasswordWorks) {
+                    throw new Error('wrong password');
                 }
-                if (args[0] === 'init') {
-                    if (repositoryExists) throw new Error('repository already initialized');
-                    repositoryExists = true;
-                    machinePasswordWorks = true;
-                    resticKeys = [{ id: 'machine-key', user: 'root', current: true }];
-                }
-                if (args[0] === 'list' && args[1] === 'locks') {
-                    return { stdout: resticLocks.map((lock) => lock.id).join('\n') };
-                }
-                if (args[0] === 'cat' && args[1] === 'lock') {
-                    const lock = resticLocks.find((candidate) => candidate.id === args[2]);
-                    if (!lock) throw new Error('lock disappeared');
-                    return {
-                        stdout: JSON.stringify({
-                            time: lock.time,
-                            hostname: lock.hostname,
-                            username: lock.username,
-                            pid: lock.pid,
-                            exclusive: lock.exclusive,
-                        }),
-                    };
-                }
-                if (args[0] === 'unlock') {
-                    resticLocks = args.includes('--remove-all')
-                        ? []
-                        : resticLocks.filter((lock) => !lock.stale);
-                }
-                if (args[0] === 'key' && args[1] === 'list') {
-                    const passwordPath = options?.env?.RESTIC_PASSWORD_FILE;
-                    if (passwordPath?.includes('/recovery-')) {
-                        const phrase = await readFile(passwordPath, 'utf8');
-                        const currentId = [...recoveryPhrases.entries()].find(
-                            ([, candidate]) => candidate === phrase
-                        )?.[0];
-                        if (!currentId) throw new Error('wrong password');
-                        return {
-                            stdout: JSON.stringify(
-                                resticKeys.map((key) => ({
-                                    id: key.id,
-                                    userName: key.user,
-                                    hostName: 'unraid',
-                                    current: key.id === currentId,
-                                }))
-                            ),
-                        };
-                    }
+                return { stdout: JSON.stringify({ id: resticRepositoryId, version: 2 }) };
+            }
+            if (args[0] === 'init') {
+                if (repositoryExists) throw new Error('repository already initialized');
+                repositoryExists = true;
+                machinePasswordWorks = true;
+                resticKeys = [{ id: 'machine-key', user: 'root', current: true }];
+            }
+            if (args[0] === 'list' && args[1] === 'locks') {
+                return { stdout: resticLocks.map((lock) => lock.id).join('\n') };
+            }
+            if (args[0] === 'cat' && args[1] === 'lock') {
+                const lock = resticLocks.find((candidate) => candidate.id === args[2]);
+                if (!lock) throw new Error('lock disappeared');
+                return {
+                    stdout: JSON.stringify({
+                        time: lock.time,
+                        hostname: lock.hostname,
+                        username: lock.username,
+                        pid: lock.pid,
+                        exclusive: lock.exclusive,
+                    }),
+                };
+            }
+            if (args[0] === 'unlock') {
+                resticLocks = args.includes('--remove-all')
+                    ? []
+                    : resticLocks.filter((lock) => !lock.stale);
+            }
+            if (args[0] === 'key' && args[1] === 'list') {
+                const passwordPath = options?.env?.RESTIC_PASSWORD_FILE;
+                if (passwordPath?.includes('/recovery-')) {
+                    const phrase = await readFile(passwordPath, 'utf8');
+                    const currentId = [...recoveryPhrases.entries()].find(
+                        ([, candidate]) => candidate === phrase
+                    )?.[0];
+                    if (!currentId) throw new Error('wrong password');
                     return {
                         stdout: JSON.stringify(
                             resticKeys.map((key) => ({
                                 id: key.id,
                                 userName: key.user,
                                 hostName: 'unraid',
-                                current: key.current,
+                                current: key.id === currentId,
                             }))
                         ),
                     };
                 }
-                if (args[0] === 'key' && args[1] === 'add') {
-                    const userIndex = args.indexOf('--user');
-                    resticKeySequence += 1;
-                    const passwordFileIndex = args.indexOf('--new-password-file');
-                    const newPasswordPath = args[passwordFileIndex + 1];
-                    const addsMachineKey = newPasswordPath === store.passwordPath;
-                    const keyId = addsMachineKey
-                        ? `machine-key-${resticKeySequence}`
-                        : `recovery-key-${resticKeySequence}`;
-                    resticKeys.push({
-                        id: keyId,
-                        user: userIndex >= 0 ? args[userIndex + 1] : '',
-                        current: false,
-                    });
-                    if (addsMachineKey) machinePasswordWorks = true;
-                    else recoveryPhrases.set(keyId, await readFile(newPasswordPath, 'utf8'));
-                }
-                if (args[0] === 'key' && args[1] === 'remove') {
-                    if (recoveryKeyRemovalFailures > 0) {
-                        recoveryKeyRemovalFailures -= 1;
-                        throw new Error('key removal failed');
-                    }
-                    resticKeys = resticKeys.filter((key) => key.id !== args[2]);
-                    recoveryPhrases.delete(args[2]);
-                }
-                if (args[0] === 'backup' && backupGate) await backupGate;
-                return { stdout: '' };
+                return {
+                    stdout: JSON.stringify(
+                        resticKeys.map((key) => ({
+                            id: key.id,
+                            userName: key.user,
+                            hostName: 'unraid',
+                            current: key.current,
+                        }))
+                    ),
+                };
             }
+            if (args[0] === 'key' && args[1] === 'add') {
+                const userIndex = args.indexOf('--user');
+                resticKeySequence += 1;
+                const passwordFileIndex = args.indexOf('--new-password-file');
+                const newPasswordPath = args[passwordFileIndex + 1];
+                const addsMachineKey = newPasswordPath === store.passwordPath;
+                const keyId = addsMachineKey
+                    ? `machine-key-${resticKeySequence}`
+                    : `recovery-key-${resticKeySequence}`;
+                resticKeys.push({
+                    id: keyId,
+                    user: userIndex >= 0 ? args[userIndex + 1] : '',
+                    current: false,
+                });
+                if (addsMachineKey) machinePasswordWorks = true;
+                else recoveryPhrases.set(keyId, await readFile(newPasswordPath, 'utf8'));
+            }
+            if (args[0] === 'key' && args[1] === 'remove') {
+                if (recoveryKeyRemovalFailures > 0) {
+                    recoveryKeyRemovalFailures -= 1;
+                    throw new Error('key removal failed');
+                }
+                resticKeys = resticKeys.filter((key) => key.id !== args[2]);
+                recoveryPhrases.delete(args[2]);
+            }
+            if (args[0] === 'backup' && backupGate) await backupGate;
+            return { stdout: '' };
+        };
+        execaMock.mockImplementation(
+            (path: string, args: string[], options?: { env?: Record<string, string> }) =>
+                scripted(path, args) ?? respond(path, args, options)
         );
         vi.stubGlobal(
             'fetch',
@@ -207,6 +281,7 @@ describe('managed backup service', () => {
                     method: init?.method ?? 'GET',
                     body: init?.body ? JSON.parse(init.body.toString()) : null,
                 });
+                if (refusal) return Response.json(refusal.body, { status: refusal.status });
                 if (url.pathname === '/backup/v1/provision') {
                     return Response.json({
                         schemaVersion: 1,
@@ -230,9 +305,9 @@ describe('managed backup service', () => {
                         serverUuid: '705372c2-c8ee-4199-8512-18dfa322617e',
                         dnshash: 'server-hash',
                         tierId: 'connect-included',
-                        quotaBytes: 10_000_000_000,
-                        usedBytes: 100,
-                        remainingBytes: 9_999_999_900,
+                        quotaBytes,
+                        usedBytes,
+                        remainingBytes: Math.max(0, quotaBytes - usedBytes),
                         objectCount: repositoryExists ? 2 : 0,
                         updatedAt: new Date().toISOString(),
                     });
@@ -254,6 +329,7 @@ describe('managed backup service', () => {
                             objectCount: repositoryExists ? 2 : 0,
                         },
                         archived: null,
+                        ...(credentialGeneration === undefined ? {} : { credentialGeneration }),
                     });
                 }
                 return Response.json({}, { status: 404 });
@@ -779,6 +855,425 @@ describe('managed backup service', () => {
         await vi.waitFor(async () => {
             expect((await store.loadInitialJob())?.last_run_status).toBe('success');
         });
+    });
+
+    const runBackup = (mode: 'manual' | 'scheduled' = 'manual') =>
+        (service as unknown as { runBackup(mode: 'manual' | 'scheduled'): Promise<void> })
+            .runBackup(mode)
+            .then(
+                () => 'success' as const,
+                () => 'failed' as const
+            );
+    const resticCommands = () =>
+        execaMock.mock.calls
+            .filter((call) => call[0] === '/usr/local/bin/restic')
+            .map((call) => call[1] as string[]);
+    const notifications = () => execaMock.mock.calls.filter((call) => call[0] === '/test/notify');
+    const lastRun = async () => (await store.loadRunState()).last_run;
+    const prunesWithoutRepack = (args: string[]) =>
+        args[0] === 'prune' && args[args.indexOf('--max-repack-size') + 1] === '0';
+
+    it('stops a backup the gateway refuses for quota, frees space, and retries once', async () => {
+        await service.setup('recovery phrase');
+        execaMock.mockClear();
+        script = [{ command: 'backup', outcome: { type: 'quota' }, times: 1 }];
+
+        await expect(runBackup()).resolves.toBe('success');
+
+        expect(signals).toEqual(['SIGTERM']);
+        const commands = resticCommands();
+        expect(commands.map((args) => args[0])).toEqual([
+            'backup',
+            'unlock',
+            'forget',
+            'prune',
+            'backup',
+            'unlock',
+            'forget',
+            'prune',
+        ]);
+        expect(commands[2]).toContain('job:f3a9d870-146c-4f9e-b078-5bb0d9f20d0c');
+        expect(commands[2]).toContain('--keep-last=7');
+        expect(commands[2]).not.toContain('--prune');
+        expect(prunesWithoutRepack(commands[3])).toBe(true);
+        expect(prunesWithoutRepack(commands[7])).toBe(true);
+        expect((await store.loadInitialJob())?.last_run_status).toBe('success');
+        expect(await lastRun()).toMatchObject({
+            status: 'success',
+            freed_space: true,
+            error: null,
+            phases: expect.arrayContaining([
+                { phase: 'backup', status: 'failed', kind: 'quota', exit_code: null },
+                { phase: 'recovery_prune', status: 'success', kind: null, exit_code: null },
+                { phase: 'backup_retry', status: 'success', kind: null, exit_code: null },
+            ]),
+        });
+        expect(notifications()).toHaveLength(0);
+    });
+
+    it('reports that the server cannot free space when the gateway also refuses the cleanup', async () => {
+        await service.setup('recovery phrase');
+        execaMock.mockClear();
+        script = [
+            { command: 'backup', outcome: { type: 'quota' }, times: 5 },
+            { command: 'forget', outcome: { type: 'quota' }, times: 5 },
+        ];
+
+        await expect(runBackup()).resolves.toBe('failed');
+
+        const commands = resticCommands().map((args) => args[0]);
+        expect(commands).toEqual(['backup', 'unlock', 'forget']);
+        expect(signals).toEqual(['SIGTERM', 'SIGTERM']);
+        expect((await store.loadInitialJob())?.last_run_status).toBe('failed');
+        expect(await lastRun()).toMatchObject({
+            status: 'failed',
+            error: { phase: 'backup', kind: 'quota', detail: 'cannot_free_space' },
+        });
+        await expect(service.status()).resolves.toMatchObject({
+            lastRun: { error: { kind: 'quota', detail: 'cannot_free_space' } },
+        });
+        expect(notifications()).toHaveLength(1);
+        expect(notifications()[0][1].join(' ')).toContain('cannot free space itself');
+    });
+
+    it('notifies once for a repeated failure and again after a successful backup', async () => {
+        await service.setup('recovery phrase');
+        execaMock.mockClear();
+        const refuseEverything = () => [
+            { command: 'backup', outcome: { type: 'quota' as const }, times: 1 },
+            { command: 'forget', outcome: { type: 'quota' as const }, times: 1 },
+        ];
+
+        script = refuseEverything();
+        await runBackup('scheduled');
+        script = refuseEverything();
+        await runBackup('scheduled');
+        expect(notifications()).toHaveLength(1);
+
+        await expect(runBackup('scheduled')).resolves.toBe('success');
+        script = refuseEverything();
+        await runBackup('scheduled');
+        expect(notifications()).toHaveLength(2);
+    });
+
+    it('kills Restic only when it ignores SIGTERM, then removes the lock it left', async () => {
+        await service.setup('recovery phrase');
+        execaMock.mockClear();
+        script = [
+            { command: 'backup', outcome: { type: 'quota', ignoreSigterm: true }, times: 1 },
+            { command: 'forget', outcome: { type: 'quota' }, times: 1 },
+        ];
+
+        await expect(runBackup()).resolves.toBe('failed');
+
+        expect(signals).toEqual(['SIGTERM', 'SIGKILL', 'SIGTERM']);
+        expect(resticCommands().map((args) => args[0])).toEqual([
+            'backup',
+            'unlock',
+            'unlock',
+            'forget',
+        ]);
+    });
+
+    it('frees space before the backup when storage is near its limit', async () => {
+        await service.setup('recovery phrase');
+        execaMock.mockClear();
+        usedBytes = 9_500_000_000;
+
+        await expect(runBackup()).resolves.toBe('success');
+
+        const commands = resticCommands();
+        expect(commands.map((args) => args[0])).toEqual([
+            'unlock',
+            'forget',
+            'prune',
+            'backup',
+            'unlock',
+            'forget',
+            'prune',
+        ]);
+        expect(commands.filter((args) => args[0] === 'prune').every(prunesWithoutRepack)).toBe(true);
+        expect(commands.some((args) => args.includes('--prune'))).toBe(false);
+        await expect(service.status()).resolves.toMatchObject({
+            storage: { level: 'warning', percent: 95 },
+        });
+    });
+
+    it('does not retry a second time when freeing space first was not enough', async () => {
+        await service.setup('recovery phrase');
+        execaMock.mockClear();
+        usedBytes = quotaBytes;
+        script = [{ command: 'backup', outcome: { type: 'quota' }, times: 5 }];
+
+        await expect(runBackup()).resolves.toBe('failed');
+
+        expect(resticCommands().filter((args) => args[0] === 'backup')).toHaveLength(1);
+        expect(await lastRun()).toMatchObject({
+            error: { kind: 'quota', detail: 'still_full' },
+        });
+        await expect(service.status()).resolves.toMatchObject({
+            storage: { level: 'full', percent: 100 },
+        });
+    });
+
+    it('keeps a good backup successful when the following prune fails', async () => {
+        await service.setup('recovery phrase');
+        execaMock.mockClear();
+        script = [
+            {
+                command: 'forget',
+                outcome: { type: 'exit', exitCode: 1, stderr: 'Fatal: unable to repack' },
+                times: 1,
+            },
+        ];
+
+        await expect(runBackup()).resolves.toBe('success');
+
+        expect((await store.loadInitialJob())?.last_run_status).toBe('success');
+        expect(await lastRun()).toMatchObject({
+            status: 'success',
+            error: null,
+            maintenance_error: { phase: 'forget_prune', kind: 'unknown', exit_code: 1 },
+        });
+        expect(notifications()).toHaveLength(0);
+    });
+
+    it('prunes without repacking when the default prune is refused for quota', async () => {
+        await service.setup('recovery phrase');
+        execaMock.mockClear();
+        script = [{ command: 'forget', outcome: { type: 'quota' }, times: 1 }];
+
+        await expect(runBackup()).resolves.toBe('success');
+
+        const commands = resticCommands();
+        expect(prunesWithoutRepack(commands[commands.length - 1])).toBe(true);
+        expect(await lastRun()).toMatchObject({ status: 'success', maintenance_error: null });
+    });
+
+    it('removes a stale lock and retries a backup that Restic could not lock', async () => {
+        await service.setup('recovery phrase');
+        execaMock.mockClear();
+        script = [
+            {
+                command: 'backup',
+                outcome: {
+                    type: 'exit',
+                    exitCode: 11,
+                    stderr: 'unable to create lock in backend: repository is already locked',
+                },
+                times: 1,
+            },
+        ];
+
+        await expect(runBackup()).resolves.toBe('success');
+
+        const commands = resticCommands();
+        expect(commands.slice(0, 3).map((args) => args[0])).toEqual(['backup', 'unlock', 'backup']);
+        expect(commands[1]).not.toContain('--remove-all');
+        expect(await lastRun()).toMatchObject({
+            phases: expect.arrayContaining([
+                { phase: 'backup', status: 'failed', kind: 'locked', exit_code: 11 },
+            ]),
+        });
+    });
+
+    it('reports a lock that is still held after one retry', async () => {
+        await service.setup('recovery phrase');
+        execaMock.mockClear();
+        script = [
+            {
+                command: 'backup',
+                outcome: { type: 'exit', exitCode: 11, stderr: 'repository is already locked' },
+                times: 5,
+            },
+        ];
+
+        await expect(runBackup()).resolves.toBe('failed');
+
+        expect(resticCommands().filter((args) => args[0] === 'backup')).toHaveLength(2);
+        expect(await lastRun()).toMatchObject({
+            error: { kind: 'locked', detail: 'stale_lock', exit_code: 11 },
+        });
+        expect(notifications()).toHaveLength(0);
+    });
+
+    it('reports a rejected credential without trying to free space', async () => {
+        await service.setup('recovery phrase');
+        execaMock.mockClear();
+        script = [
+            {
+                command: 'backup',
+                outcome: {
+                    type: 'exit',
+                    exitCode: 1,
+                    stderr: 'Fatal: unexpected HTTP response (401): 401 Unauthorized',
+                },
+                times: 5,
+            },
+        ];
+
+        await expect(runBackup()).resolves.toBe('failed');
+        await expect(runBackup()).resolves.toBe('failed');
+
+        expect(resticCommands().map((args) => args[0])).toEqual(['backup', 'backup']);
+        expect(await lastRun()).toMatchObject({
+            error: { phase: 'backup', kind: 'auth', exit_code: 1 },
+        });
+        expect(notifications()).toHaveLength(1);
+    });
+
+    it('asks to reconnect when the gateway holds no credential, and reconnects without a phrase', async () => {
+        await service.setup('recovery phrase');
+        credentialGeneration = null;
+        execaMock.mockClear();
+
+        await expect(service.status()).resolves.toMatchObject({
+            state: 'reconnect_required',
+            configured: true,
+        });
+        await expect(runBackup('scheduled')).resolves.toBe('failed');
+        expect(resticCommands()).toHaveLength(0);
+        expect(await lastRun()).toMatchObject({
+            error: { phase: 'preflight', kind: 'auth', detail: 'reconnect_required' },
+        });
+
+        requests = [];
+        await expect(service.reconnect()).resolves.toMatchObject({ repositoryId: 'repository-1' });
+        expect(requests.map((request) => request.path)).toEqual([
+            '/backup/v1/provision',
+            '/backup/v1/provision/confirm',
+            '/backup/v1/provision/finalize',
+        ]);
+        expect(resticCommands().some((args) => args[0] === 'key')).toBe(false);
+        expect(await store.isCoreReady()).toBe(true);
+        credentialGeneration = 1;
+        await expect(service.status()).resolves.toMatchObject({ state: 'configured' });
+    });
+
+    it('reports cleared storage and leaves Restic alone when the gateway has another repository', async () => {
+        await service.setup('recovery phrase');
+        currentRepositoryId = 'repository-2';
+        credentialGeneration = null;
+        execaMock.mockClear();
+
+        await expect(service.status()).resolves.toMatchObject({
+            state: 'storage_cleared',
+            configured: false,
+        });
+        await expect(runBackup('scheduled')).resolves.toBe('failed');
+
+        expect(resticCommands()).toHaveLength(0);
+        expect(await lastRun()).toMatchObject({ error: { kind: 'storage_cleared' } });
+        expect(notifications()).toHaveLength(1);
+    });
+
+    it('refuses to reconnect to a repository that is not the one this server set up', async () => {
+        await service.setup('recovery phrase');
+        resticRepositoryId = 'restic-repository-2';
+
+        await expect(service.reconnect()).rejects.toBeInstanceOf(ManagedBackupStorageClearedError);
+
+        expect(await store.loadStaging()).toBeNull();
+        expect(await store.isCoreReady()).toBe(true);
+    });
+
+    it('keeps a set-up server configured and backing up when the status read fails', async () => {
+        await service.setup('recovery phrase');
+        currentRepositoryId = '__unavailable__';
+        execaMock.mockClear();
+
+        await expect(service.status()).resolves.toMatchObject({ state: 'configured', configured: true });
+        await expect(runBackup('scheduled')).resolves.toBe('success');
+        expect(resticCommands().some((args) => args[0] === 'backup')).toBe(true);
+    });
+
+    it('reports a plan without backup storage and does not start Restic', async () => {
+        await service.setup('recovery phrase');
+        quotaBytes = 0;
+        execaMock.mockClear();
+
+        await expect(service.status()).resolves.toMatchObject({ state: 'not_included', storage: null });
+        await expect(runBackup('scheduled')).resolves.toBe('failed');
+
+        expect(resticCommands()).toHaveLength(0);
+        expect(await lastRun()).toMatchObject({ error: { kind: 'plan_inactive' } });
+    });
+
+    it('keeps the typed plan and owner refusals from provisioning', async () => {
+        refusal = {
+            status: 403,
+            body: { error: 'backup plan is inactive', reason: 'backup_not_entitled' },
+        };
+        await expect(service.setup('recovery phrase')).rejects.toMatchObject({
+            status: 403,
+            reason: 'backup_not_entitled',
+        });
+
+        refusal = {
+            status: 409,
+            body: {
+                error: 'backup storage belongs to another account',
+                reason: 'backup_owner_mismatch',
+            },
+        };
+        const error = await service.setup('recovery phrase').catch((caught: unknown) => caught);
+        expect(error).toBeInstanceOf(ManagedBackupRequestError);
+        expect(error).toMatchObject({ status: 409, reason: 'backup_owner_mismatch' });
+        await expect(service.status()).resolves.toMatchObject({
+            state: 'unavailable',
+            usage: { state: 'unavailable', reason: 'owner_mismatch' },
+        });
+        expect(execaMock.mock.calls.some((call) => call[0] === '/usr/local/bin/restic')).toBe(false);
+    });
+
+    it('does not start Restic for a server that another account owns', async () => {
+        await service.setup('recovery phrase');
+        execaMock.mockClear();
+        refusal = {
+            status: 409,
+            body: {
+                error: 'backup storage belongs to another account',
+                reason: 'backup_owner_mismatch',
+            },
+        };
+
+        await expect(service.status()).resolves.toMatchObject({ state: 'configured' });
+        await expect(runBackup('scheduled')).resolves.toBe('failed');
+
+        expect(resticCommands()).toHaveLength(0);
+        expect(await lastRun()).toMatchObject({ error: { kind: 'owner_mismatch' } });
+    });
+
+    it('frees space on request without running a backup', async () => {
+        await service.setup('recovery phrase');
+        execaMock.mockClear();
+
+        expect(service.startFreeSpace()).toEqual({ started: true });
+        await vi.waitFor(async () => expect((await lastRun())?.mode).toBe('free_space'));
+
+        const commands = resticCommands();
+        expect(commands.map((args) => args[0])).toEqual(['unlock', 'forget', 'prune']);
+        expect(prunesWithoutRepack(commands[2])).toBe(true);
+        expect((await store.loadInitialJob())?.last_run_status).toBeNull();
+    });
+});
+
+describe('classifyResticFailure', () => {
+    it('names the cause from the exit code and the gateway response', () => {
+        expect(classifyResticFailure(1, quotaRefusal)).toBe('quota');
+        expect(classifyResticFailure(11, quotaRefusal)).toBe('quota');
+        expect(classifyResticFailure(1, 'unexpected HTTP response (401): 401 Unauthorized')).toBe(
+            'auth'
+        );
+        expect(classifyResticFailure(1, 'unexpected HTTP response (403): 403 Forbidden')).toBe(
+            'plan_inactive'
+        );
+        expect(classifyResticFailure(11, '')).toBe('locked');
+        expect(classifyResticFailure(1, 'dial tcp: lookup connect.example: no such host')).toBe(
+            'network'
+        );
+        expect(classifyResticFailure(1, 'Fatal: something else')).toBe('unknown');
+        expect(classifyResticFailure(null, '')).toBe('unknown');
     });
 });
 
