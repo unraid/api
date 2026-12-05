@@ -378,6 +378,7 @@ export class ManagedBackupService {
             pending_repository_id: repository.repositoryId,
         });
         await this.reconcilePending();
+        await this.store.saveRunState({ schema_version: 1 }).catch(() => undefined);
     }
 
     /**

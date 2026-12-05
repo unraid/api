@@ -1147,7 +1147,10 @@ describe('managed backup service', () => {
         expect(resticCommands().some((args) => args[0] === 'key')).toBe(false);
         expect(await store.isCoreReady()).toBe(true);
         credentialGeneration = 1;
-        await expect(service.status()).resolves.toMatchObject({ state: 'configured' });
+        await expect(service.status()).resolves.toMatchObject({
+            state: 'configured',
+            lastRun: null,
+        });
     });
 
     it('reports cleared storage and leaves Restic alone when the gateway has another repository', async () => {
