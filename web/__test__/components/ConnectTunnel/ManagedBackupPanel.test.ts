@@ -5,8 +5,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ManagedBackupStatus } from '~/components/ConnectTunnel/managed-backup.api';
 
 import {
+  freeManagedBackupSpace,
   getManagedBackupLocks,
   getManagedBackupStatus,
+  reconnectManagedBackup,
   runManagedBackup,
   setupManagedBackup,
   unlockManagedBackup,
@@ -20,6 +22,8 @@ vi.mock('~/components/ConnectTunnel/managed-backup.api', () => ({
   setupManagedBackup: vi.fn(),
   runManagedBackup: vi.fn(),
   unlockManagedBackup: vi.fn(),
+  reconnectManagedBackup: vi.fn(),
+  freeManagedBackupSpace: vi.fn(),
 }));
 
 const unconfigured = (): ManagedBackupStatus => ({
@@ -45,6 +49,37 @@ const unconfigured = (): ManagedBackupStatus => ({
       updatedAt: '2026-09-01T12:00:00.000Z',
     },
   },
+});
+
+const configured = (): ManagedBackupStatus => ({
+  ...unconfigured(),
+  state: 'configured',
+  configured: true,
+  repositoryConfigured: true,
+  repositoryInitialized: true,
+  storage: { level: 'ok', percent: 12 },
+  lastRun: null,
+  job: {
+    id: 'connect-managed-flash-backup',
+    name: 'Flash Backup',
+    enabled: true,
+    schedule: '0 3 * * *',
+    lastRunAt: '2026-09-01T12:00:00.000Z',
+    lastRunStatus: 'success',
+  },
+});
+
+const failedRun = (
+  kind: 'quota' | 'auth' | 'locked',
+  detail: 'cannot_free_space' | 'still_full' | null = null
+): NonNullable<ManagedBackupStatus['lastRun']> => ({
+  mode: 'scheduled',
+  started_at: '2026-09-01T12:00:00.000Z',
+  finished_at: '2026-09-01T12:00:05.000Z',
+  status: 'failed',
+  freed_space: false,
+  error: { phase: 'backup', kind, detail, exit_code: 1 },
+  maintenance_error: null,
 });
 
 const wrappers: ReturnType<typeof mount>[] = [];
@@ -309,5 +344,132 @@ describe('managed flash backup', () => {
     await flushPromises();
 
     expect(unlockManagedBackup).toHaveBeenCalledExactlyOnceWith(true);
+  });
+
+  it('says that the plan has no backup storage and offers no setup', async () => {
+    const value = unconfigured();
+    value.state = 'not_included';
+    const wrapper = await render(value);
+
+    expect(wrapper.text()).toContain('Backup storage is not included in your plan.');
+    expect(wrapper.find('code').exists()).toBe(false);
+    expect(action(wrapper, 'Set up flash backup')).toBeUndefined();
+  });
+
+  it('offers to reconnect without a phrase when the gateway holds no credential', async () => {
+    const value = configured();
+    value.state = 'reconnect_required';
+    vi.mocked(reconnectManagedBackup).mockResolvedValue(new Response());
+    const wrapper = await render(value);
+
+    expect(wrapper.text()).toContain(
+      'This server lost its access to its backup storage, for example after the server changed owners or the plan lapsed. Backups to Connect fail until you reconnect. The stored backups were kept.'
+    );
+    expect(wrapper.text()).toContain('reconnecting does not ask for a recovery phrase');
+    await action(wrapper, 'Reconnect backup storage').trigger('click');
+    await flushPromises();
+
+    expect(reconnectManagedBackup).toHaveBeenCalledOnce();
+    expect(setupManagedBackup).not.toHaveBeenCalled();
+  });
+
+  it('offers to reconnect when the last backup was refused and the gateway reports no credential state', async () => {
+    const value = configured();
+    value.job!.lastRunStatus = 'failed';
+    value.lastRun = failedRun('auth');
+    const wrapper = await render(value);
+
+    expect(wrapper.text()).toContain('Reconnect required');
+    expect(action(wrapper, 'Reconnect backup storage')).toBeDefined();
+  });
+
+  it('names the plan when the gateway refuses to reconnect', async () => {
+    const value = configured();
+    value.state = 'reconnect_required';
+    vi.mocked(reconnectManagedBackup).mockRejectedValue({ status: 403 });
+    const wrapper = await render(value);
+
+    await action(wrapper, 'Reconnect backup storage').trigger('click');
+    await flushPromises();
+
+    expect(wrapper.get('[role="alert"]').text()).toContain(
+      'Backup storage is not included in your plan.'
+    );
+  });
+
+  it('explains cleared storage above a new recovery phrase', async () => {
+    const value = unconfigured();
+    value.state = 'storage_cleared';
+    const wrapper = await render(value);
+
+    expect(wrapper.text()).toContain(
+      'The backup storage this server used was cleared. Backups to Connect fail until you set it up again with a new recovery phrase.'
+    );
+    expect(wrapper.get('code').text()).toMatch(/^[a-f0-9]{4}(?:-[a-f0-9]{4}){7}$/);
+  });
+
+  it('says what to do when storage is full and the server cannot free space', async () => {
+    const value = configured();
+    value.storage = { level: 'full', percent: 100 };
+    value.job!.lastRunStatus = 'failed';
+    value.lastRun = failedRun('quota', 'cannot_free_space');
+    vi.mocked(freeManagedBackupSpace).mockResolvedValue({ started: true });
+    const wrapper = await render(value);
+
+    expect(wrapper.text()).toContain('this server cannot free space itself');
+    expect(wrapper.text()).toContain('Clear the stored backups from your Unraid account');
+    expect(wrapper.text()).toContain('Backup storage is full. New backups fail until space is freed.');
+    expect(wrapper.get('[role="progressbar"]').attributes('aria-valuenow')).toBe('100');
+    await action(wrapper, 'Free up space now').trigger('click');
+    await flushPromises();
+    expect(freeManagedBackupSpace).toHaveBeenCalledOnce();
+  });
+
+  it('warns before storage fills and hides the warning when there is room', async () => {
+    const value = configured();
+    value.storage = { level: 'warning', percent: 93 };
+    const warned = await render(value);
+    expect(warned.text()).toContain('Backup storage is 93% full.');
+    expect(action(warned, 'Free up space now')).toBeDefined();
+
+    const roomy = await render(configured());
+    expect(roomy.text()).not.toContain('% full');
+    expect(action(roomy, 'Free up space now')).toBeUndefined();
+  });
+
+  it('points to the lock dialog when the repository is locked', async () => {
+    const value = configured();
+    value.job!.lastRunStatus = 'failed';
+    value.lastRun = failedRun('locked');
+    const wrapper = await render(value);
+
+    expect(wrapper.text()).toContain('the repository is locked');
+    expect(action(wrapper, 'Reconnect backup storage')).toBeUndefined();
+  });
+
+  it('reports a failed cleanup without calling the backup failed', async () => {
+    const value = configured();
+    value.lastRun = {
+      ...failedRun('quota'),
+      status: 'success',
+      error: null,
+      maintenance_error: { phase: 'forget_prune', kind: 'unknown', detail: null, exit_code: 1 },
+    };
+    const wrapper = await render(value);
+
+    expect(wrapper.text()).toContain('Last backup complete');
+    expect(wrapper.text()).toContain('older backups could not be cleaned up');
+  });
+
+  it('names the plan when setup is refused for a plan without storage', async () => {
+    vi.mocked(setupManagedBackup).mockRejectedValue({ status: 403 });
+    const wrapper = await render();
+    await wrapper.get('input[type="checkbox"]').setValue(true);
+    await action(wrapper, 'Set up flash backup').trigger('click');
+    await flushPromises();
+
+    expect(wrapper.get('[role="alert"]').text()).toContain(
+      'Backup storage is not included in your plan.'
+    );
   });
 });

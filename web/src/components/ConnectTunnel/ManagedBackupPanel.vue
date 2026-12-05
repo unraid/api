@@ -33,8 +33,10 @@ import type {
 } from '~/components/ConnectTunnel/managed-backup.api';
 
 import {
+  freeManagedBackupSpace,
   getManagedBackupLocks,
   getManagedBackupStatus,
+  reconnectManagedBackup,
   runManagedBackup,
   setupManagedBackup,
   unlockManagedBackup,
@@ -97,6 +99,36 @@ const canChangePhrase = computed(
 const currentUsage = computed(() =>
   status.value?.usage.state === 'current' ? status.value.usage.value : null
 );
+const notIncluded = computed(() => status.value?.state === 'not_included');
+const storageCleared = computed(() => status.value?.state === 'storage_cleared');
+const lastFailure = computed(() =>
+  status.value?.job?.lastRunStatus === 'failed' && !status.value.running
+    ? (status.value.lastRun?.error ?? null)
+    : null
+);
+const needsReconnect = computed(
+  () => status.value?.state === 'reconnect_required' || lastFailure.value?.kind === 'auth'
+);
+const failureMessage = computed(() => {
+  const failure = lastFailure.value;
+  if (!failure || needsReconnect.value) return '';
+  if (failure.kind === 'quota') {
+    return t(
+      failure.detail === 'still_full'
+        ? 'connectBackup.error.quotaStillFull'
+        : 'connectBackup.error.quotaCannotFree'
+    );
+  }
+  return t(`connectBackup.error.${failure.kind}`);
+});
+const cleanupFailed = computed(() =>
+  Boolean(
+    status.value?.job?.lastRunStatus === 'success' &&
+      status.value.lastRun?.status === 'success' &&
+      status.value.lastRun.maintenance_error
+  )
+);
+const storage = computed(() => status.value?.storage ?? null);
 const backupStatus = computed(() => {
   if (status.value?.running || status.value?.job?.lastRunStatus === 'running') return 'running';
   return status.value?.job?.lastRunStatus ?? 'never';
@@ -150,6 +182,50 @@ async function refresh() {
   }
 }
 
+function refusalStatus(caught: unknown): number | null {
+  return typeof caught === 'object' &&
+    caught !== null &&
+    'status' in caught &&
+    typeof caught.status === 'number'
+    ? caught.status
+    : null;
+}
+
+function refusalMessage(caught: unknown, fallback: string): string {
+  const refused = refusalStatus(caught);
+  if (refused === 403) return t('connectBackup.notIncluded');
+  if (refused === 409) return t('connectBackup.error.owner_mismatch');
+  return t(fallback);
+}
+
+async function reconnect() {
+  if (busy.value || status.value?.running) return;
+  busy.value = true;
+  error.value = '';
+  try {
+    await reconnectManagedBackup();
+    await refresh();
+  } catch (caught) {
+    error.value = refusalMessage(caught, 'connectBackup.reconnect.failed');
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function freeSpace() {
+  if (busy.value || status.value?.running) return;
+  busy.value = true;
+  error.value = '';
+  try {
+    await freeManagedBackupSpace();
+    await refresh();
+  } catch {
+    error.value = t('connectBackup.storage.freeFailed');
+  } finally {
+    busy.value = false;
+  }
+}
+
 async function initializeFlashJob() {
   busy.value = true;
   error.value = '';
@@ -171,8 +247,9 @@ async function setUp() {
     await setupManagedBackup(recoveryPhrase.value);
     clearPhrase();
     await refresh();
-  } catch {
-    error.value = t(
+  } catch (caught) {
+    error.value = refusalMessage(
+      caught,
       needsRepositoryUnlock.value ? 'connectBackup.unlock.failed' : 'connectBackup.setupFailed'
     );
   } finally {
@@ -338,7 +415,41 @@ onBeforeUnmount(() => {
       {{ t('connectBackup.signIn') }}
     </p>
 
+    <p v-else-if="notIncluded" class="mt-5" role="status">
+      {{ t('connectBackup.notIncluded') }}
+    </p>
+
     <div v-else-if="status?.configured" class="mt-5 space-y-5">
+      <div
+        v-if="needsReconnect"
+        class="border-warning/50 bg-warning/5 space-y-3 rounded-lg border p-4"
+        role="alert"
+      >
+        <div class="flex gap-3">
+          <ExclamationTriangleIcon class="text-warning mt-0.5 h-5 w-5 shrink-0" aria-hidden="true" />
+          <div>
+            <p class="font-medium">{{ t('connectBackup.reconnect.title') }}</p>
+            <p class="mt-1 text-sm leading-6">{{ t('connectBackup.reconnect.description') }}</p>
+            <p class="text-muted-foreground mt-1 text-sm leading-6">
+              {{ t('connectBackup.reconnect.help') }}
+            </p>
+          </div>
+        </div>
+        <Button :disabled="busy || status.running" @click="reconnect">
+          {{ t(busy ? 'connectBackup.reconnect.reconnecting' : 'connectBackup.reconnect.action') }}
+        </Button>
+      </div>
+      <div
+        v-else-if="failureMessage"
+        class="border-destructive/40 bg-destructive/5 flex gap-3 rounded-lg border p-4"
+        role="alert"
+      >
+        <ExclamationTriangleIcon class="text-destructive mt-0.5 h-5 w-5 shrink-0" aria-hidden="true" />
+        <p class="text-sm leading-6">{{ failureMessage }}</p>
+      </div>
+      <p v-else-if="cleanupFailed" class="text-muted-foreground text-sm" role="status">
+        {{ t('connectBackup.error.cleanup') }}
+      </p>
       <div class="grid gap-3 @md:grid-cols-3">
         <div class="border-border bg-background/60 rounded-lg border p-4">
           <p class="text-muted-foreground text-sm">{{ t('connectBackup.summary.status') }}</p>
@@ -368,6 +479,45 @@ onBeforeUnmount(() => {
                 : t('connectBackup.unavailable')
             }}
           </p>
+        </div>
+      </div>
+      <div v-if="storage" class="space-y-2">
+        <div
+          class="bg-muted h-2 overflow-hidden rounded-full"
+          role="progressbar"
+          :aria-label="t('connectBackup.summary.used')"
+          aria-valuemin="0"
+          aria-valuemax="100"
+          :aria-valuenow="storage.percent"
+        >
+          <div
+            class="h-full rounded-full"
+            :class="{
+              'bg-primary': storage.level === 'ok',
+              'bg-warning': storage.level === 'warning',
+              'bg-destructive': storage.level === 'full',
+            }"
+            :style="{ width: `${storage.percent}%` }"
+          />
+        </div>
+        <div v-if="storage.level !== 'ok'" class="flex flex-wrap items-center gap-3">
+          <p
+            class="max-w-prose text-sm leading-6"
+            :class="storage.level === 'full' ? 'text-destructive' : 'text-warning'"
+            role="status"
+          >
+            {{
+              t(
+                storage.level === 'full'
+                  ? 'connectBackup.storage.full'
+                  : 'connectBackup.storage.warning',
+                { percent: storage.percent }
+              )
+            }}
+          </p>
+          <Button variant="outline" :disabled="busy || status.running" @click="freeSpace">
+            {{ t('connectBackup.storage.free') }}
+          </Button>
         </div>
       </div>
       <div class="flex flex-wrap items-center gap-3">
@@ -556,6 +706,14 @@ onBeforeUnmount(() => {
     </div>
 
     <div v-else-if="status?.signedIn" class="mt-5 space-y-5">
+      <div
+        v-if="storageCleared"
+        class="border-warning/50 bg-warning/5 flex gap-3 rounded-lg border p-4"
+        role="alert"
+      >
+        <ExclamationTriangleIcon class="text-warning mt-0.5 h-5 w-5 shrink-0" aria-hidden="true" />
+        <p class="text-sm leading-6">{{ t('connectBackup.storageCleared') }}</p>
+      </div>
       <div class="border-warning/50 bg-warning/5 flex gap-3 rounded-lg border p-4">
         <KeyIcon class="text-warning mt-0.5 h-5 w-5 shrink-0" aria-hidden="true" />
         <div>
