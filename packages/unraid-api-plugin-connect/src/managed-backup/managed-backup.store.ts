@@ -138,6 +138,16 @@ export interface StagedManagedBackup extends JsonObject {
     transport_password: string;
 }
 
+/**
+ * The paths Unraid Core never copies into a flash backup. They are repeated
+ * here so a repository shared with Core after an upgrade keeps one rule.
+ */
+const coreCredentialPatterns = [
+    'config/unraid/secret_key_base',
+    'config/unraid/storage/.credentials/**',
+    'config/unraid/backup/.credentials/**',
+];
+
 const recommendedExcludePresets = [
     'system_images',
     'plugin_archives',
@@ -186,6 +196,16 @@ export class ManagedBackupStore {
 
     private transportCredentialPath(id: string): string {
         return join(this.credentialsDir, `${id}.transport.enc`);
+    }
+
+    /**
+     * Paths a flash backup never copies, whatever presets or patterns the job
+     * has: the Restic machine password, the gateway credential, and the key
+     * that encrypts them. A backup must not hold the keys to itself. After a
+     * restore they are absent, and the recovery phrase sets the server up again.
+     */
+    secretPaths(): string[] {
+        return [...new Set([this.credentialsDir, this.secretKeyPath, ...coreCredentialPatterns])];
     }
 
     async loadState(): Promise<ManagedBackupState> {

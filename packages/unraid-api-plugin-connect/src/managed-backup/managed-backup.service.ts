@@ -793,7 +793,9 @@ export class ManagedBackupService {
         }
         const args = ['backup', '--repo', target.uri, '--json'];
         for (const tag of tags) args.push('--tag', tag);
-        for (const pattern of jobExcludePatterns(job)) args.push('--exclude', pattern);
+        for (const pattern of [...this.store.secretPaths(), ...jobExcludePatterns(job)]) {
+            args.push('--exclude', pattern);
+        }
         args.push(...job.flags.filter((flag) => typeof flag === 'string'));
         args.push(typeof job.source_config.path === 'string' ? job.source_config.path : '/boot');
         return args;

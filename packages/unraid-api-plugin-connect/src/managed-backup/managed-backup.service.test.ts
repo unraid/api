@@ -1323,6 +1323,76 @@ describe('managed backup service', () => {
         expect(signals).toEqual([]);
     });
 
+    it('never copies its own credentials or their key, whatever the job excludes', async () => {
+        await service.setup('recovery phrase');
+        const jobsPath = join(legacyFlashDir, 'jobs.json');
+        const jobs = JSON.parse(await readFile(jobsPath, 'utf8'));
+        await writeFile(
+            jobsPath,
+            JSON.stringify([
+                {
+                    ...jobs[0],
+                    source_config: { path: '/boot', exclude_presets: [] },
+                    exclude_patterns: [],
+                },
+            ])
+        );
+        execaMock.mockClear();
+
+        await expect(runBackup()).resolves.toBe('success');
+
+        const backup = resticCommands().find((args) => args[0] === 'backup')!;
+        const excluded = backup.filter((_, index) => backup[index - 1] === '--exclude');
+        expect(excluded).toEqual([
+            join(targetDir, '.credentials'),
+            join(directory, 'secret_key_base'),
+            'config/unraid/secret_key_base',
+            'config/unraid/storage/.credentials/**',
+            'config/unraid/backup/.credentials/**',
+        ]);
+    });
+
+    it('sets a restored server up again from the recovery phrase alone', async () => {
+        const phrase = 'recovery phrase';
+        await service.setup(phrase);
+        const recoveryKeyId = (await store.loadState()).recovery_key_id;
+        await rm(join(targetDir, '.credentials'), { recursive: true });
+        await rm(join(directory, 'secret_key_base'));
+        machinePasswordWorks = false;
+        store = new ManagedBackupStore(config);
+        service = new ManagedBackupService(
+            config,
+            { getConfig: () => ({ apikey }) } as ConnectConfigPersister,
+            store
+        );
+        execaMock.mockClear();
+
+        await expect(service.status()).resolves.toMatchObject({
+            state: 'backup_found',
+            configured: false,
+            repositoryInitialized: true,
+        });
+        await expect(service.setup('not the phrase')).rejects.toBeInstanceOf(
+            IncorrectRecoveryPhraseError
+        );
+        await expect(service.setup(phrase)).resolves.toMatchObject({ repositoryId: 'repository-1' });
+
+        const commands = resticCommands();
+        expect(commands.some((args) => args[0] === 'init')).toBe(false);
+        const keyAdds = execaMock.mock.calls.filter(
+            (call) => call[1][0] === 'key' && call[1][1] === 'add'
+        );
+        expect(keyAdds).toHaveLength(1);
+        expect(keyAdds[0][1]).toContain(store.passwordPath);
+        expect(keyAdds[0][2].env.RESTIC_PASSWORD_FILE).toMatch(/\/recovery-[0-9a-f-]+\.pass$/);
+        expect(await store.loadState()).toMatchObject({
+            recovery_key_id: recoveryKeyId,
+            setup_complete: true,
+        });
+        expect(await store.isCoreReady()).toBe(true);
+        await expect(runBackup()).resolves.toBe('success');
+    });
+
     it('frees space on request without running a backup', async () => {
         await service.setup('recovery phrase');
         execaMock.mockClear();
