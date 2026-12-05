@@ -21,8 +21,15 @@ import {
     InvalidRecoveryPhraseError,
     ManagedBackupBusyError,
     ManagedBackupService,
+    ManagedBackupSignedOutError,
     ManagedBackupStorageClearedError,
 } from './managed-backup.service.js';
+
+const signInRequired = () =>
+    new ConflictException({
+        message: 'Sign in to Unraid Connect to use flash backup.',
+        reason: 'signed_out',
+    });
 
 function planRefusal(error: unknown): ForbiddenException | ConflictException | null {
     if (!(error instanceof ManagedBackupRequestError)) return null;
@@ -104,6 +111,7 @@ export class ManagedBackupController {
         try {
             return await this.backup.reconnect();
         } catch (error) {
+            if (error instanceof ManagedBackupSignedOutError) throw signInRequired();
             if (error instanceof ManagedBackupBusyError) {
                 throw new ConflictException('Wait for the current backup to finish before reconnecting');
             }
@@ -123,13 +131,23 @@ export class ManagedBackupController {
     @Post('/free-space')
     @UsePermissions({ action: AuthAction.UPDATE_ANY, resource: Resource.FLASH })
     freeSpace() {
-        return this.backup.startFreeSpace();
+        try {
+            return this.backup.startFreeSpace();
+        } catch (error) {
+            if (error instanceof ManagedBackupSignedOutError) throw signInRequired();
+            throw error;
+        }
     }
 
     @Post('/run')
     @UsePermissions({ action: AuthAction.UPDATE_ANY, resource: Resource.FLASH })
     run() {
-        return this.backup.startBackup();
+        try {
+            return this.backup.startBackup();
+        } catch (error) {
+            if (error instanceof ManagedBackupSignedOutError) throw signInRequired();
+            throw error;
+        }
     }
 
     @Get('/locks')

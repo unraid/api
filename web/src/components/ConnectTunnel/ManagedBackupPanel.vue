@@ -411,9 +411,12 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <p v-if="status && !status.signedIn" class="mt-5" role="status">
-      {{ t('connectBackup.signIn') }}
-    </p>
+    <div v-if="status && !status.signedIn" class="mt-5" role="status">
+      <p class="font-medium">{{ t('connectBackup.signInRequired') }}</p>
+      <p class="text-muted-foreground mt-1 max-w-prose text-sm leading-6">
+        {{ t(status.repositoryConfigured ? 'connectBackup.signInPaused' : 'connectBackup.signIn') }}
+      </p>
+    </div>
 
     <p v-else-if="notIncluded" class="mt-5" role="status">
       {{ t('connectBackup.notIncluded') }}

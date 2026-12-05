@@ -1108,6 +1108,8 @@
   "connectBackup.loadFailed": "Flash backup status could not be loaded. Retry to reconnect.",
   "connectBackup.refresh": "Refresh flash backup status",
   "connectBackup.signIn": "Sign in to Unraid Connect to set up flash backup.",
+  "connectBackup.signInRequired": "Sign in required",
+  "connectBackup.signInPaused": "Backups are paused until this server is signed in to Unraid Connect. The backup setup and keys on this server were kept, and scheduled backups resume after you sign in.",
   "connectBackup.unavailable": "Unavailable",
   "connectBackup.storageUnavailable": "Connect backup storage could not be confirmed for this server. Connect will retry automatically.",
   "connectBackup.summary.status": "Backup status",

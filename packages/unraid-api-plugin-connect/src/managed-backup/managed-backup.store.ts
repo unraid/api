@@ -77,7 +77,8 @@ export interface ManagedBackupRun extends JsonObject {
     mode: 'manual' | 'scheduled' | 'free_space';
     started_at: string;
     finished_at: string;
-    status: 'success' | 'failed';
+    status: 'success' | 'failed' | 'skipped';
+    skip_reason?: 'signed_out';
     freed_space: boolean;
     error: ManagedBackupRunError | null;
     maintenance_error: ManagedBackupRunError | null;

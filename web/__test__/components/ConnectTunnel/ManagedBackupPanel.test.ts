@@ -346,6 +346,23 @@ describe('managed flash backup', () => {
     expect(unlockManagedBackup).toHaveBeenCalledExactlyOnceWith(true);
   });
 
+  it('says that backups are paused while a set-up server is signed out', async () => {
+    const value = configured();
+    value.signedIn = false;
+    value.state = 'signed_out';
+    value.usage = { state: 'unavailable', reason: null };
+    const wrapper = await render(value);
+
+    expect(wrapper.text()).toContain('Sign in required');
+    expect(wrapper.text()).toContain('Backups are paused until this server is signed in');
+    expect(action(wrapper, 'Back up now')).toBeUndefined();
+
+    const fresh = unconfigured();
+    fresh.signedIn = false;
+    const unset = await render(fresh);
+    expect(unset.text()).toContain('Sign in to Unraid Connect to set up flash backup.');
+  });
+
   it('says that the plan has no backup storage and offers no setup', async () => {
     const value = unconfigured();
     value.state = 'not_included';

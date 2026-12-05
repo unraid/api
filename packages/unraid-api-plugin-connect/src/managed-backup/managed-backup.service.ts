@@ -194,6 +194,7 @@ export class IncorrectRecoveryPhraseError extends Error {}
 export class ManagedBackupBusyError extends Error {}
 export class ManagedBackupStorageClearedError extends Error {}
 export class ManagedBackupNotConfiguredError extends Error {}
+export class ManagedBackupSignedOutError extends Error {}
 
 export function recoveryPhraseIsUsable(phrase: string): boolean {
     const byteLength = new TextEncoder().encode(phrase).byteLength;
@@ -236,7 +237,7 @@ export class ManagedBackupService {
         const currentRepositoryMatches =
             repositoryState === null || repositoryState.current?.repositoryId === state.repository_id;
         const effectiveRepositoryConfigured = repositoryConfigured && currentRepositoryMatches;
-        const signedIn = Boolean(this.connect.getConfig().apikey);
+        const signedIn = this.signedIn();
         const repositoryInitialized =
             effectiveRepositoryConfigured || (usage.state === 'current' && usage.value.objectCount > 0);
         const browseUrl =
@@ -387,6 +388,7 @@ export class ManagedBackupService {
      * recovery phrase is needed and the current phrase keeps working.
      */
     async reconnect(): Promise<{ schemaVersion: 1; repositoryId: string }> {
+        if (!this.signedIn()) throw new ManagedBackupSignedOutError();
         if (this.running) throw new ManagedBackupBusyError();
         return this.serial(async () => {
             if (this.running) throw new ManagedBackupBusyError();
@@ -417,7 +419,12 @@ export class ManagedBackupService {
         });
     }
 
+    private signedIn(): boolean {
+        return Boolean(this.connect.getConfig().apikey);
+    }
+
     startFreeSpace(): { started: boolean } {
+        if (!this.signedIn()) throw new ManagedBackupSignedOutError();
         if (this.running) return { started: false };
         this.running = true;
         void this.serial(() => this.runFreeSpace())
@@ -428,7 +435,13 @@ export class ManagedBackupService {
         return { started: true };
     }
 
+    /**
+     * A manual backup is refused while signed out, because neither the plan
+     * nor the repository state can be read. A scheduled one is recorded as
+     * skipped by runBackup. A run that is already in progress is left alone.
+     */
     startBackup(mode: 'manual' | 'scheduled' = 'manual'): { started: boolean } {
+        if (mode === 'manual' && !this.signedIn()) throw new ManagedBackupSignedOutError();
         if (this.running) return { started: false };
         this.running = true;
         void this.serial(() => this.runBackup(mode))
@@ -626,6 +639,21 @@ export class ManagedBackupService {
             throw new Error('Managed flash backup is not configured');
         }
         const startedAt = new Date().toISOString();
+        if (!this.signedIn()) {
+            this.logger.log('Managed flash backup skipped: this server is not signed in to Connect');
+            await this.recordRun({
+                mode,
+                started_at: startedAt,
+                finished_at: startedAt,
+                status: 'skipped',
+                skip_reason: 'signed_out',
+                freed_space: false,
+                error: null,
+                maintenance_error: null,
+                phases: [],
+            });
+            return;
+        }
         const context: RunContext = {
             target: loaded.target,
             env: this.resticEnv(loaded.target, loaded.transportPassword),

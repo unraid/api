@@ -13,6 +13,7 @@ import {
     cronMatches,
     IncorrectRecoveryPhraseError,
     ManagedBackupService,
+    ManagedBackupSignedOutError,
     ManagedBackupStorageClearedError,
     recoveryPhraseIsUsable,
 } from './managed-backup.service.js';
@@ -65,6 +66,7 @@ describe('managed backup service', () => {
     let quotaBytes: number;
     let credentialGeneration: number | null | undefined;
     let refusal: { status: number; body: object } | null;
+    let apikey: string;
     let resticLocks: Array<{
         id: string;
         time: string;
@@ -97,6 +99,7 @@ describe('managed backup service', () => {
         quotaBytes = 10_000_000_000;
         credentialGeneration = undefined;
         refusal = null;
+        apikey = 'server-key';
         resticLocks = [];
         migrationMarker = join(directory, 'migration-pending');
         migrationCompleteMarker = join(directory, 'migration-complete');
@@ -122,7 +125,7 @@ describe('managed backup service', () => {
         });
         store = new ManagedBackupStore(config);
         const connect = {
-            getConfig: () => ({ apikey: 'server-key' }),
+            getConfig: () => ({ apikey }),
         } as ConnectConfigPersister;
         service = new ManagedBackupService(config, connect, store);
         const scripted = (path: string, args: string[]) => {
@@ -1245,6 +1248,79 @@ describe('managed backup service', () => {
 
         expect(resticCommands()).toHaveLength(0);
         expect(await lastRun()).toMatchObject({ error: { kind: 'owner_mismatch' } });
+    });
+
+    it('skips a scheduled backup while signed out without failing or notifying', async () => {
+        await service.setup('recovery phrase');
+        await runBackup();
+        const before = await readTree(targetDir);
+        apikey = '';
+        requests = [];
+        execaMock.mockClear();
+
+        await expect(runBackup('scheduled')).resolves.toBe('success');
+
+        expect(execaMock).not.toHaveBeenCalled();
+        expect(requests).toEqual([]);
+        expect(await lastRun()).toMatchObject({
+            status: 'skipped',
+            skip_reason: 'signed_out',
+            error: null,
+        });
+        expect((await store.loadInitialJob())?.last_run_status).toBe('success');
+        expect(await readTree(targetDir)).toBe(before);
+        await expect(service.status()).resolves.toMatchObject({
+            state: 'signed_out',
+            signedIn: false,
+            repositoryConfigured: true,
+            lastRun: { status: 'skipped', skip_reason: 'signed_out' },
+        });
+    });
+
+    it('resumes scheduled backups after sign-in', async () => {
+        await service.setup('recovery phrase');
+        apikey = '';
+        await runBackup('scheduled');
+        apikey = 'server-key';
+        execaMock.mockClear();
+
+        await expect(runBackup('scheduled')).resolves.toBe('success');
+
+        expect(resticCommands().filter((args) => args[0] === 'backup')).toHaveLength(1);
+        expect(await lastRun()).toMatchObject({ status: 'success' });
+    });
+
+    it('refuses manual actions while signed out', async () => {
+        await service.setup('recovery phrase');
+        apikey = '';
+        execaMock.mockClear();
+
+        expect(() => service.startBackup()).toThrow(ManagedBackupSignedOutError);
+        expect(() => service.startFreeSpace()).toThrow(ManagedBackupSignedOutError);
+        await expect(service.reconnect()).rejects.toBeInstanceOf(ManagedBackupSignedOutError);
+        expect(service.startBackup('scheduled')).toEqual({ started: true });
+        await vi.waitFor(async () => expect((await lastRun())?.status).toBe('skipped'));
+        expect(execaMock).not.toHaveBeenCalled();
+    });
+
+    it('lets a backup that is already running finish after sign-out', async () => {
+        await service.setup('recovery phrase');
+        let releaseBackup!: () => void;
+        backupGate = new Promise<void>((resolve) => {
+            releaseBackup = resolve;
+        });
+        service.startBackup();
+        await vi.waitFor(() => {
+            expect(execaMock.mock.calls.some((call) => call[1][0] === 'backup')).toBe(true);
+        });
+
+        apikey = '';
+        releaseBackup();
+
+        await vi.waitFor(async () => {
+            expect((await store.loadInitialJob())?.last_run_status).toBe('success');
+        });
+        expect(signals).toEqual([]);
     });
 
     it('frees space on request without running a backup', async () => {
