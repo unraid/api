@@ -1424,6 +1424,23 @@ describe('classifyResticFailure', () => {
         expect(classifyResticFailure(1, 'Fatal: something else')).toBe('unknown');
         expect(classifyResticFailure(null, '')).toBe('unknown');
     });
+
+    it('reads the JSON errors Restic 0.18 prints for commands run with --json', () => {
+        const locked = JSON.stringify({
+            message_type: 'exit_error',
+            code: 11,
+            message:
+                'unable to create lock in backend: repository is already locked by PID 21349 on Tower by root (UID 0, GID 0)',
+        });
+        const full = JSON.stringify({
+            message_type: 'exit_error',
+            code: 1,
+            message: `Fatal: unable to save snapshot: ${quotaRefusal}`,
+        });
+        expect(classifyResticFailure(11, locked)).toBe('locked');
+        expect(classifyResticFailure(null, locked)).toBe('locked');
+        expect(classifyResticFailure(1, full)).toBe('quota');
+    });
 });
 
 describe('recoveryPhraseIsUsable', () => {
