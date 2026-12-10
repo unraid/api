@@ -1,6 +1,6 @@
 {
   "name": "@unraid/ui",
-  "version": "4.37.12",
+  "version": "4.37.13",
   "private": true,
   "license": "GPL-2.0-or-later",
   "type": "module",
