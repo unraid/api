@@ -57,8 +57,8 @@
         "unraid-api": "dist/cli.js"
     },
     "dependencies": {
-        "@apollo/client": "3.14.0",
-        "@apollo/server": "5.5.1",
+        "@apollo/client": "4.3.11",
+        "@apollo/server": "6.0.0",
         "@as-integrations/fastify": "3.1.0",
         "@escape.tech/graphql-armor": "3.2.0",
         "@fastify/cookie": "11.0.2",
