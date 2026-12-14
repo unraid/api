@@ -248,22 +248,14 @@ export class UPSService {
 
         const shouldEnableKillPower = config.killUps === 'yes';
 
-        try {
-            await this.modifyRc6File(shouldEnableKillPower);
-        } catch (error) {
-            // If file doesn't exist, just skip (e.g., in tests)
-            if (error instanceof Error && error.message.includes('not found')) {
-                this.logger.debug(`Skipping killpower configuration: ${this.rc6Path} not found`);
-                return;
-            }
-            throw error;
-        }
+        await this.modifyRc6File(shouldEnableKillPower);
     }
 
     private async modifyRc6File(enableKillPower: boolean): Promise<void> {
         const content = await this.readFileIfExists(this.rc6Path);
-        if (!content) {
-            throw new Error(`${this.rc6Path} not found`);
+        if (content === null) {
+            this.logger.debug(`Skipping killpower configuration: ${this.rc6Path} not found`);
+            return;
         }
 
         const killPowerCommand = '/etc/apcupsd/apccontrol killpower; /sbin/poweroff';
@@ -304,8 +296,10 @@ export class UPSService {
         try {
             return await readFile(path, 'utf-8');
         } catch (error) {
-            // File doesn't exist or can't be read
-            return null;
+            if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
+                return null;
+            }
+            throw error;
         }
     }
 
