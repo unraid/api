@@ -1,6 +1,6 @@
 import { Field, InputType, Int, registerEnumType } from '@nestjs/graphql';
 
-import { IsEnum, IsOptional, IsString, Max, Min } from 'class-validator';
+import { IsEnum, IsOptional, IsString, Max, Min, NotContains } from 'class-validator';
 
 /**
  * Service state for UPS daemon
@@ -88,6 +88,8 @@ export class UPSConfigInput {
     })
     @IsOptional()
     @IsString()
+    @NotContains('\r')
+    @NotContains('\n')
     customUpsCable?: string;
 
     @Field(() => UPSType, {
@@ -105,6 +107,8 @@ export class UPSConfigInput {
     })
     @IsOptional()
     @IsString()
+    @NotContains('\r')
+    @NotContains('\n')
     device?: string;
 
     @Field(() => Int, {
