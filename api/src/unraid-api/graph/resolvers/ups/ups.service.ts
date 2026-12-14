@@ -1,7 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { readFile, stat, writeFile } from 'fs/promises';
+import { open, readFile, realpath, rename, rm, stat, writeFile } from 'fs/promises';
+import { randomUUID } from 'node:crypto';
 
-import { writeFile as atomicWriteFile } from 'atomically';
 import { execa } from 'execa';
 import { z } from 'zod';
 
@@ -285,8 +285,28 @@ export class UPSService {
 
         // Write the modified content
         try {
-            const { mode } = await stat(this.rc6Path);
-            await atomicWriteFile(this.rc6Path, modifiedContent, { encoding: 'utf-8', mode });
+            const target = await realpath(this.rc6Path);
+            const { mode, uid, gid } = await stat(target);
+            const temporaryPath = `${target}.${randomUUID()}.tmp`;
+            const temporaryFile = await open(temporaryPath, 'wx', mode);
+            try {
+                try {
+                    await temporaryFile.writeFile(modifiedContent, 'utf-8');
+                    if (
+                        (await temporaryFile.stat()).size !== Buffer.byteLength(modifiedContent, 'utf-8')
+                    ) {
+                        throw new Error('Incomplete shutdown script write');
+                    }
+                    await temporaryFile.chown(uid, gid);
+                    await temporaryFile.chmod(mode);
+                    await temporaryFile.sync();
+                } finally {
+                    await temporaryFile.close();
+                }
+                await rename(temporaryPath, target);
+            } finally {
+                await rm(temporaryPath, { force: true });
+            }
             this.logger.debug(
                 enableKillPower ? 'Added killpower to rc.6' : 'Removed killpower from rc.6'
             );
