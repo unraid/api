@@ -4,9 +4,13 @@ import { AuthAction, Resource } from '@unraid/shared/graphql.model.js';
 import { UsePermissions } from '@unraid/shared/use-permissions.directive.js';
 import { PubSub } from 'graphql-subscriptions';
 
-import { UPSConfigInput } from '@app/unraid-api/graph/resolvers/ups/ups.inputs.js';
+import { UPSCableType, UPSConfigInput } from '@app/unraid-api/graph/resolvers/ups/ups.inputs.js';
 import { UPSConfiguration, UPSDevice } from '@app/unraid-api/graph/resolvers/ups/ups.model.js';
-import { UPSData, UPSService } from '@app/unraid-api/graph/resolvers/ups/ups.service.js';
+import {
+    getCustomUpsCable,
+    UPSData,
+    UPSService,
+} from '@app/unraid-api/graph/resolvers/ups/ups.service.js';
 
 @Resolver(() => UPSDevice)
 export class UPSResolver {
@@ -76,10 +80,11 @@ export class UPSResolver {
     })
     async upsConfiguration(): Promise<UPSConfiguration> {
         const config = await this.upsService.getCurrentConfig();
+        const customUpsCable = getCustomUpsCable(config);
         return {
             service: config.SERVICE,
-            upsCable: config.UPSCABLE,
-            customUpsCable: config.CUSTOMUPSCABLE,
+            upsCable: customUpsCable !== undefined ? UPSCableType.CUSTOM : config.UPSCABLE,
+            customUpsCable,
             upsType: config.UPSTYPE,
             device: config.DEVICE,
             overrideUpsCapacity: config.OVERRIDE_UPS_CAPACITY,

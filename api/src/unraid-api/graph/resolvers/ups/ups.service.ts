@@ -5,7 +5,7 @@ import { execa } from 'execa';
 import { z } from 'zod';
 
 import { fileExists } from '@app/core/utils/files/file-exists.js';
-import { UPSConfigInput } from '@app/unraid-api/graph/resolvers/ups/ups.inputs.js';
+import { UPSCableType, UPSConfigInput } from '@app/unraid-api/graph/resolvers/ups/ups.inputs.js';
 
 const UPSSchema = z.object({
     MODEL: z.string().optional(),
@@ -38,6 +38,14 @@ const UPSConfigSchema = z.object({
 });
 
 export type UPSConfig = z.infer<typeof UPSConfigSchema>;
+
+export function getCustomUpsCable(config: UPSConfig): string | undefined {
+    if (config.UPSCABLE === UPSCableType.CUSTOM) {
+        return config.CUSTOMUPSCABLE;
+    }
+    const cable = config.UPSCABLE;
+    return cable && !Object.values(UPSCableType).some((value) => value === cable) ? cable : undefined;
+}
 
 @Injectable()
 export class UPSService {
@@ -91,10 +99,14 @@ export class UPSService {
     }
 
     private mergeConfigurations(config: UPSConfigInput, currentConfig: UPSConfig) {
+        const currentCustomCable = getCustomUpsCable(currentConfig);
         return {
             service: config.service ?? currentConfig.SERVICE ?? 'disable',
-            upsCable: config.upsCable ?? currentConfig.UPSCABLE ?? 'usb',
-            customUpsCable: config.customUpsCable ?? currentConfig.CUSTOMUPSCABLE,
+            upsCable:
+                config.upsCable ??
+                (currentCustomCable !== undefined ? UPSCableType.CUSTOM : currentConfig.UPSCABLE) ??
+                UPSCableType.USB,
+            customUpsCable: config.customUpsCable ?? currentCustomCable,
             upsType: config.upsType ?? currentConfig.UPSTYPE ?? 'usb',
             device: config.device ?? currentConfig.DEVICE ?? '',
             overrideUpsCapacity: config.overrideUpsCapacity ?? currentConfig.OVERRIDE_UPS_CAPACITY,
@@ -111,6 +123,9 @@ export class UPSService {
         }
         if (!config.device && config.upsType !== 'usb') {
             throw new Error('device is required for non-USB UPS types');
+        }
+        if (config.upsCable === UPSCableType.CUSTOM && !config.customUpsCable) {
+            throw new Error('Custom cable configuration is required');
         }
     }
 
@@ -314,6 +329,12 @@ export class UPSService {
     }
 
     private parseApcupsdConfig(content: string): Record<string, any> {
+        const numericDirectives = new Set([
+            'OVERRIDE_UPS_CAPACITY',
+            'BATTERYLEVEL',
+            'MINUTES',
+            'TIMEOUT',
+        ]);
         return content
             .split('\n')
             .map((line) => line.trim())
@@ -331,9 +352,10 @@ export class UPSService {
                     }
 
                     // Convert numeric values
-                    config[directive] = /^\d+$/.test(parsedValue)
-                        ? parseInt(parsedValue, 10)
-                        : parsedValue;
+                    config[directive] =
+                        numericDirectives.has(directive) && /^\d+$/.test(parsedValue)
+                            ? parseInt(parsedValue, 10)
+                            : parsedValue;
 
                     return config;
                 },
