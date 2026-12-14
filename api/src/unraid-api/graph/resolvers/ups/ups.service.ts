@@ -87,13 +87,18 @@ export class UPSService {
 
             this.validateConfiguration(mergedConfig);
 
+            const rc6Content =
+                mergedConfig.service !== 'enable' && mergedConfig.killUps === 'yes'
+                    ? null
+                    : await this.readFileIfExists(this.rc6Path);
+
             await this.stopUPSService();
 
             const newConfig = this.prepareConfigObject(mergedConfig, currentConfig);
 
             await this.writeConfigurationWithBackup(newConfig, currentConfig);
 
-            await this.configureKillPower(mergedConfig);
+            await this.configureKillPower(mergedConfig, rc6Content);
 
             if (mergedConfig.service === 'enable') {
                 await this.startUPSService();
@@ -240,7 +245,8 @@ export class UPSService {
     }
 
     private async configureKillPower(
-        config: ReturnType<typeof this.mergeConfigurations>
+        config: ReturnType<typeof this.mergeConfigurations>,
+        content: string | null
     ): Promise<void> {
         if (config.service !== 'enable' && config.killUps === 'yes') {
             this.logger.debug('Skipping killpower configuration: service is not enabled');
@@ -249,11 +255,10 @@ export class UPSService {
 
         const shouldEnableKillPower = config.killUps === 'yes';
 
-        await this.modifyRc6File(shouldEnableKillPower);
+        await this.modifyRc6File(shouldEnableKillPower, content);
     }
 
-    private async modifyRc6File(enableKillPower: boolean): Promise<void> {
-        const content = await this.readFileIfExists(this.rc6Path);
+    private async modifyRc6File(enableKillPower: boolean, content: string | null): Promise<void> {
         if (content === null) {
             this.logger.debug(`Skipping killpower configuration: ${this.rc6Path} not found`);
             return;
