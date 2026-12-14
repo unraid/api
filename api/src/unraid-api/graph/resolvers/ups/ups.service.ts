@@ -133,7 +133,14 @@ export class UPSService {
         try {
             await execa('/etc/rc.d/rc.apcupsd', ['stop'], { timeout: 10000 });
         } catch (error) {
-            this.logger.warn('Failed to stop apcupsd service (may not be running):', error);
+            const probe = await execa('/usr/bin/pgrep', ['-x', 'apcupsd'], {
+                reject: false,
+                timeout: 10000,
+            });
+            if (probe.exitCode !== 1) {
+                throw new Error('Could not confirm that the UPS service stopped');
+            }
+            this.logger.debug('UPS service is already stopped:', error);
         }
     }
 
