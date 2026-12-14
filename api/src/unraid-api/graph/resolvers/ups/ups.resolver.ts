@@ -1,3 +1,4 @@
+import { Logger } from '@nestjs/common';
 import { Args, Mutation, Query, Resolver, Subscription } from '@nestjs/graphql';
 
 import { AuthAction, Resource } from '@unraid/shared/graphql.model.js';
@@ -14,6 +15,8 @@ import {
 
 @Resolver(() => UPSDevice)
 export class UPSResolver {
+    private readonly logger = new Logger(UPSResolver.name);
+
     constructor(
         private readonly upsService: UPSService,
         private readonly pubSub: PubSub
@@ -106,9 +109,13 @@ export class UPSResolver {
     })
     async configureUps(@Args('config') config: UPSConfigInput): Promise<boolean> {
         await this.upsService.configureUPS(config);
-        const updatedData = await this.upsService.getUPSData();
-        const newDevice = this.createUPSDevice(updatedData, updatedData.MODEL || 'ups1');
-        this.pubSub.publish('upsUpdates', { upsUpdates: newDevice });
+        try {
+            const updatedData = await this.upsService.getUPSData();
+            const newDevice = this.createUPSDevice(updatedData, updatedData.MODEL || 'ups1');
+            await this.pubSub.publish('upsUpdates', { upsUpdates: newDevice });
+        } catch (error) {
+            this.logger.debug('UPS configuration saved; current device data is unavailable', error);
+        }
         return true;
     }
 
