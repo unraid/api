@@ -1,15 +1,22 @@
+import { Logger } from '@nestjs/common';
 import { Args, Mutation, Query, Resolver, Subscription } from '@nestjs/graphql';
 
 import { AuthAction, Resource } from '@unraid/shared/graphql.model.js';
 import { UsePermissions } from '@unraid/shared/use-permissions.directive.js';
 import { PubSub } from 'graphql-subscriptions';
 
-import { UPSConfigInput } from '@app/unraid-api/graph/resolvers/ups/ups.inputs.js';
+import { UPSCableType, UPSConfigInput } from '@app/unraid-api/graph/resolvers/ups/ups.inputs.js';
 import { UPSConfiguration, UPSDevice } from '@app/unraid-api/graph/resolvers/ups/ups.model.js';
-import { UPSData, UPSService } from '@app/unraid-api/graph/resolvers/ups/ups.service.js';
+import {
+    getCustomUpsCable,
+    UPSData,
+    UPSService,
+} from '@app/unraid-api/graph/resolvers/ups/ups.service.js';
 
 @Resolver(() => UPSDevice)
 export class UPSResolver {
+    private readonly logger = new Logger(UPSResolver.name);
+
     constructor(
         private readonly upsService: UPSService,
         private readonly pubSub: PubSub
@@ -44,22 +51,22 @@ export class UPSResolver {
         };
     }
 
+    @Query(() => [UPSDevice])
     @UsePermissions({
         action: AuthAction.READ_ANY,
         resource: Resource.CONFIG,
     })
-    @Query(() => [UPSDevice])
     async upsDevices(): Promise<UPSDevice[]> {
         const upsData = await this.upsService.getUPSData();
         // Assuming single UPS for now, but this could be expanded to support multiple devices
         return [this.createUPSDevice(upsData, upsData.MODEL || 'ups1')];
     }
 
+    @Query(() => UPSDevice, { nullable: true })
     @UsePermissions({
         action: AuthAction.READ_ANY,
         resource: Resource.CONFIG,
     })
-    @Query(() => UPSDevice, { nullable: true })
     async upsDeviceById(@Args('id') id: string): Promise<UPSDevice | null> {
         const upsData = await this.upsService.getUPSData();
         const deviceId = upsData.MODEL || 'ups1';
@@ -69,17 +76,18 @@ export class UPSResolver {
         return null;
     }
 
+    @Query(() => UPSConfiguration)
     @UsePermissions({
         action: AuthAction.READ_ANY,
         resource: Resource.CONFIG,
     })
-    @Query(() => UPSConfiguration)
     async upsConfiguration(): Promise<UPSConfiguration> {
         const config = await this.upsService.getCurrentConfig();
+        const customUpsCable = getCustomUpsCable(config);
         return {
             service: config.SERVICE,
-            upsCable: config.UPSCABLE,
-            customUpsCable: config.CUSTOMUPSCABLE,
+            upsCable: customUpsCable !== undefined ? UPSCableType.CUSTOM : config.UPSCABLE,
+            customUpsCable,
             upsType: config.UPSTYPE,
             device: config.DEVICE,
             overrideUpsCapacity: config.OVERRIDE_UPS_CAPACITY,
@@ -94,24 +102,28 @@ export class UPSResolver {
         };
     }
 
+    @Mutation(() => Boolean)
     @UsePermissions({
         action: AuthAction.UPDATE_ANY,
         resource: Resource.CONFIG,
     })
-    @Mutation(() => Boolean)
     async configureUps(@Args('config') config: UPSConfigInput): Promise<boolean> {
         await this.upsService.configureUPS(config);
-        const updatedData = await this.upsService.getUPSData();
-        const newDevice = this.createUPSDevice(updatedData, updatedData.MODEL || 'ups1');
-        this.pubSub.publish('upsUpdates', { upsUpdates: newDevice });
+        try {
+            const updatedData = await this.upsService.getUPSData();
+            const newDevice = this.createUPSDevice(updatedData, updatedData.MODEL || 'ups1');
+            await this.pubSub.publish('upsUpdates', { upsUpdates: newDevice });
+        } catch (error) {
+            this.logger.debug('UPS configuration saved; current device data is unavailable', error);
+        }
         return true;
     }
 
+    @Subscription(() => UPSDevice)
     @UsePermissions({
         action: AuthAction.READ_ANY,
         resource: Resource.CONFIG,
     })
-    @Subscription(() => UPSDevice)
     upsUpdates() {
         return this.pubSub.asyncIterableIterator('upsUpdates');
     }

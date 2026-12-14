@@ -1,11 +1,12 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { readFile, writeFile } from 'fs/promises';
+import { open, readFile, realpath, rename, rm, stat, writeFile } from 'fs/promises';
+import { randomUUID } from 'node:crypto';
 
 import { execa } from 'execa';
 import { z } from 'zod';
 
 import { fileExists } from '@app/core/utils/files/file-exists.js';
-import { UPSConfigInput } from '@app/unraid-api/graph/resolvers/ups/ups.inputs.js';
+import { UPSCableType, UPSConfigInput } from '@app/unraid-api/graph/resolvers/ups/ups.inputs.js';
 
 const UPSSchema = z.object({
     MODEL: z.string().optional(),
@@ -39,11 +40,20 @@ const UPSConfigSchema = z.object({
 
 export type UPSConfig = z.infer<typeof UPSConfigSchema>;
 
+export function getCustomUpsCable(config: UPSConfig): string | undefined {
+    if (config.UPSCABLE === UPSCableType.CUSTOM) {
+        return config.CUSTOMUPSCABLE;
+    }
+    const cable = config.UPSCABLE;
+    return cable && !Object.values(UPSCableType).some((value) => value === cable) ? cable : undefined;
+}
+
 @Injectable()
 export class UPSService {
     private readonly logger = new Logger(UPSService.name);
     private readonly configPath = '/etc/apcupsd/apcupsd.conf';
     private rc6Path = '/etc/rc.d/rc.6'; // Made non-readonly for testing
+    private configurationQueue: Promise<void> = Promise.resolve();
 
     async getUPSData(): Promise<UPSData> {
         try {
@@ -64,12 +74,23 @@ export class UPSService {
         }
     }
 
-    async configureUPS(config: UPSConfigInput): Promise<void> {
+    configureUPS(config: UPSConfigInput): Promise<void> {
+        const operation = this.configurationQueue.then(() => this.applyConfiguration(config));
+        this.configurationQueue = operation.catch(() => undefined);
+        return operation;
+    }
+
+    private async applyConfiguration(config: UPSConfigInput): Promise<void> {
         try {
             const currentConfig = await this.getCurrentConfig();
             const mergedConfig = this.mergeConfigurations(config, currentConfig);
 
             this.validateConfiguration(mergedConfig);
+
+            const rc6Content =
+                mergedConfig.service !== 'enable' && mergedConfig.killUps === 'yes'
+                    ? null
+                    : await this.readFileIfExists(this.rc6Path);
 
             await this.stopUPSService();
 
@@ -77,7 +98,7 @@ export class UPSService {
 
             await this.writeConfigurationWithBackup(newConfig, currentConfig);
 
-            await this.configureKillPower(mergedConfig);
+            await this.configureKillPower(mergedConfig, rc6Content);
 
             if (mergedConfig.service === 'enable') {
                 await this.startUPSService();
@@ -91,10 +112,14 @@ export class UPSService {
     }
 
     private mergeConfigurations(config: UPSConfigInput, currentConfig: UPSConfig) {
+        const currentCustomCable = getCustomUpsCable(currentConfig);
         return {
             service: config.service ?? currentConfig.SERVICE ?? 'disable',
-            upsCable: config.upsCable ?? currentConfig.UPSCABLE ?? 'usb',
-            customUpsCable: config.customUpsCable ?? currentConfig.CUSTOMUPSCABLE,
+            upsCable:
+                config.upsCable ??
+                (currentCustomCable !== undefined ? UPSCableType.CUSTOM : currentConfig.UPSCABLE) ??
+                UPSCableType.USB,
+            customUpsCable: config.customUpsCable ?? currentCustomCable,
             upsType: config.upsType ?? currentConfig.UPSTYPE ?? 'usb',
             device: config.device ?? currentConfig.DEVICE ?? '',
             overrideUpsCapacity: config.overrideUpsCapacity ?? currentConfig.OVERRIDE_UPS_CAPACITY,
@@ -112,13 +137,23 @@ export class UPSService {
         if (!config.device && config.upsType !== 'usb') {
             throw new Error('device is required for non-USB UPS types');
         }
+        if (config.upsCable === UPSCableType.CUSTOM && !config.customUpsCable) {
+            throw new Error('Custom cable configuration is required');
+        }
     }
 
     private async stopUPSService(): Promise<void> {
         try {
             await execa('/etc/rc.d/rc.apcupsd', ['stop'], { timeout: 10000 });
         } catch (error) {
-            this.logger.warn('Failed to stop apcupsd service (may not be running):', error);
+            const probe = await execa('/usr/bin/pgrep', ['-x', 'apcupsd'], {
+                reject: false,
+                timeout: 10000,
+            });
+            if (probe.exitCode !== 1) {
+                throw new Error('Could not confirm that the UPS service stopped');
+            }
+            this.logger.debug('UPS service is already stopped:', error);
         }
     }
 
@@ -210,32 +245,23 @@ export class UPSService {
     }
 
     private async configureKillPower(
-        config: ReturnType<typeof this.mergeConfigurations>
+        config: ReturnType<typeof this.mergeConfigurations>,
+        content: string | null
     ): Promise<void> {
-        // Only configure killpower if service is enabled
-        if (config.service !== 'enable') {
+        if (config.service !== 'enable' && config.killUps === 'yes') {
             this.logger.debug('Skipping killpower configuration: service is not enabled');
             return;
         }
 
         const shouldEnableKillPower = config.killUps === 'yes';
 
-        try {
-            await this.modifyRc6File(shouldEnableKillPower);
-        } catch (error) {
-            // If file doesn't exist, just skip (e.g., in tests)
-            if (error instanceof Error && error.message.includes('not found')) {
-                this.logger.debug(`Skipping killpower configuration: ${this.rc6Path} not found`);
-                return;
-            }
-            throw error;
-        }
+        await this.modifyRc6File(shouldEnableKillPower, content);
     }
 
-    private async modifyRc6File(enableKillPower: boolean): Promise<void> {
-        const content = await this.readFileIfExists(this.rc6Path);
-        if (!content) {
-            throw new Error(`${this.rc6Path} not found`);
+    private async modifyRc6File(enableKillPower: boolean, content: string | null): Promise<void> {
+        if (content === null) {
+            this.logger.debug(`Skipping killpower configuration: ${this.rc6Path} not found`);
+            return;
         }
 
         const killPowerCommand = '/etc/apcupsd/apccontrol killpower; /sbin/poweroff';
@@ -259,7 +285,28 @@ export class UPSService {
 
         // Write the modified content
         try {
-            await writeFile(this.rc6Path, modifiedContent, 'utf-8');
+            const target = await realpath(this.rc6Path);
+            const { mode, uid, gid } = await stat(target);
+            const temporaryPath = `${target}.${randomUUID()}.tmp`;
+            const temporaryFile = await open(temporaryPath, 'wx', mode);
+            try {
+                try {
+                    await temporaryFile.writeFile(modifiedContent, 'utf-8');
+                    if (
+                        (await temporaryFile.stat()).size !== Buffer.byteLength(modifiedContent, 'utf-8')
+                    ) {
+                        throw new Error('Incomplete shutdown script write');
+                    }
+                    await temporaryFile.chown(uid, gid);
+                    await temporaryFile.chmod(mode);
+                    await temporaryFile.sync();
+                } finally {
+                    await temporaryFile.close();
+                }
+                await rename(temporaryPath, target);
+            } finally {
+                await rm(temporaryPath, { force: true });
+            }
             this.logger.debug(
                 enableKillPower ? 'Added killpower to rc.6' : 'Removed killpower from rc.6'
             );
@@ -276,8 +323,10 @@ export class UPSService {
         try {
             return await readFile(path, 'utf-8');
         } catch (error) {
-            // File doesn't exist or can't be read
-            return null;
+            if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
+                return null;
+            }
+            throw error;
         }
     }
 
@@ -314,6 +363,12 @@ export class UPSService {
     }
 
     private parseApcupsdConfig(content: string): Record<string, any> {
+        const numericDirectives = new Set([
+            'OVERRIDE_UPS_CAPACITY',
+            'BATTERYLEVEL',
+            'MINUTES',
+            'TIMEOUT',
+        ]);
         return content
             .split('\n')
             .map((line) => line.trim())
@@ -331,9 +386,10 @@ export class UPSService {
                     }
 
                     // Convert numeric values
-                    config[directive] = /^\d+$/.test(parsedValue)
-                        ? parseInt(parsedValue, 10)
-                        : parsedValue;
+                    config[directive] =
+                        numericDirectives.has(directive) && /^\d+$/.test(parsedValue)
+                            ? parseInt(parsedValue, 10)
+                            : parsedValue;
 
                     return config;
                 },
