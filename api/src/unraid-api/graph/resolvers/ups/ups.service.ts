@@ -42,7 +42,7 @@ const UPSConfigSchema = z.object({
 export type UPSConfig = z.infer<typeof UPSConfigSchema>;
 
 const APCUPSD_HEADER = '## apcupsd.conf v1.1 ##';
-const DAEMON_DIRECTIVE = /^[ \t]*([A-Z_]+)(?:[ \t]+(.*))?$/;
+const DAEMON_DIRECTIVE = /^[ \t]*([A-Z_]+)(?:[ \t]+(.*))?$/i;
 const SAVED_SETTING = /^[ \t]*([A-Z_]+)=(.*)$/;
 const NUMBER_SETTINGS = ['OVERRIDE_UPS_CAPACITY', 'BATTERYLEVEL', 'MINUTES', 'TIMEOUT'];
 const WEBGUI_ONLY_SETTINGS = ['SERVICE', 'KILLUPS', 'CUSTOMUPSCABLE', 'OVERRIDE_UPS_CAPACITY'];
@@ -81,8 +81,15 @@ export class UPSService {
     }
 
     configureUPS(config: UPSConfigInput): Promise<void> {
-        const operation = this.configurationQueue.then(() => this.applyConfiguration(config));
-        this.configurationQueue = operation.catch(() => undefined);
+        return this.queueConfiguration(() => this.applyConfiguration(config));
+    }
+
+    private queueConfiguration<T>(callback: () => Promise<T>): Promise<T> {
+        const operation = this.configurationQueue.then(callback);
+        this.configurationQueue = operation.then(
+            () => undefined,
+            () => undefined
+        );
         return operation;
     }
 
@@ -158,8 +165,6 @@ export class UPSService {
             }
 
             const wasRunning = await this.isUPSServiceRunning();
-            if (wasRunning) await this.stopUPSService();
-
             await this.writeConfiguration(updates, wasRunning, service === 'enable');
         } catch (error) {
             this.logger.error('Error configuring UPS:', error);
@@ -230,7 +235,9 @@ export class UPSService {
         shouldStart: boolean
     ): Promise<void> {
         const applied: ConfigFileUpdate[] = [];
+        let startAttempted = false;
         try {
+            if (wasRunning) await this.stopUPSService();
             const nativeConfig = updates[0];
             if (nativeConfig.previous !== null && nativeConfig.previous !== nativeConfig.contents) {
                 await this.writeFileAtomically(`${nativeConfig.path}.backup`, nativeConfig.previous);
@@ -240,8 +247,21 @@ export class UPSService {
                 await this.writeFileAtomically(update.path, update.contents);
                 applied.push(update);
             }
-            if (shouldStart) await this.startUPSService();
+            if (shouldStart) {
+                startAttempted = true;
+                await this.startUPSService();
+            }
         } catch (error) {
+            if (startAttempted) {
+                try {
+                    await this.stopUPSService();
+                } catch (stopError) {
+                    this.logger.error('Could not stop apcupsd after the failed start', stopError);
+                    throw new Error('Recovery incomplete: could not stop apcupsd to restore settings', {
+                        cause: error,
+                    });
+                }
+            }
             let restored = true;
             for (const { path, previous } of applied.reverse()) {
                 try {
@@ -257,13 +277,19 @@ export class UPSService {
             }
             if (restored && wasRunning) {
                 try {
-                    await this.startUPSService();
+                    if (!(await this.isUPSServiceRunning())) await this.startUPSService();
                 } catch (startError) {
+                    restored = false;
                     this.logger.error(
                         'Failed to restart apcupsd after restoring configuration',
                         startError
                     );
                 }
+            }
+            if (!restored) {
+                throw new Error('Recovery incomplete: could not restore the previous UPS state', {
+                    cause: error,
+                });
             }
             throw error;
         }
@@ -299,8 +325,11 @@ export class UPSService {
                 await handle.close();
             }
             await rename(temporaryPath, target);
-        } finally {
-            await rm(temporaryPath, { force: true });
+        } catch (error) {
+            await rm(temporaryPath, { force: true }).catch((cleanupError) => {
+                this.logger.warn('Could not remove temporary UPS config file', cleanupError);
+            });
+            throw error;
         }
     }
 
@@ -336,12 +365,14 @@ export class UPSService {
         return readings;
     }
 
-    async getCurrentConfig(): Promise<UPSConfig> {
-        const [nativeContents, savedContents] = await Promise.all([
-            this.readFileIfExists(this.configPath),
-            this.readFileIfExists(this.settingsPath),
-        ]);
-        return this.parseConfiguration(nativeContents, savedContents);
+    getCurrentConfig(): Promise<UPSConfig> {
+        return this.queueConfiguration(async () => {
+            const [nativeContents, savedContents] = await Promise.all([
+                this.readFileIfExists(this.configPath),
+                this.readFileIfExists(this.settingsPath),
+            ]);
+            return this.parseConfiguration(nativeContents, savedContents);
+        });
     }
 
     private parseConfiguration(nativeContents: string | null, savedContents: string | null): UPSConfig {
@@ -353,7 +384,9 @@ export class UPSService {
             for (const line of text.split(/\r?\n/)) {
                 const match = pattern.exec(line);
                 if (!match) continue;
-                const [, key, raw = ''] = match;
+                const [, name, raw = ''] = match;
+                const native = pattern === DAEMON_DIRECTIVE;
+                const key = native ? name.toUpperCase() : name;
                 const value = raw.trim();
                 const unquoted =
                     value.startsWith('"') && value.endsWith('"')
@@ -362,8 +395,9 @@ export class UPSService {
                 if (NUMBER_SETTINGS.includes(key)) {
                     if (unquoted === '') {
                         delete values[key];
-                    } else if (/^-?\d+$/.test(unquoted)) {
-                        values[key] = Number(unquoted);
+                    } else {
+                        const number = (native ? /^[+-]?\d+/ : /^-?\d+$/).exec(unquoted)?.[0];
+                        if (number !== undefined) values[key] = Number(number);
                     }
                 } else {
                     values[key] = unquoted;
@@ -410,7 +444,8 @@ export class UPSService {
         const lines: string[] = [];
         const replaced = new Set<string>();
         for (const line of contents.replace(/\r?\n$/, '').split(/\r?\n/)) {
-            const key = pattern.exec(line)?.[1];
+            const name = pattern.exec(line)?.[1];
+            const key = pattern === DAEMON_DIRECTIVE ? name?.toUpperCase() : name;
             if (!key || !updates.has(key)) {
                 if (line || contents) lines.push(line);
                 continue;

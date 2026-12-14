@@ -352,6 +352,86 @@ describe('UPSService', () => {
             expect(await readFile(configPath, 'utf-8')).toBe(originalContent);
             await expect(readFile(settingsPath)).rejects.toMatchObject({ code: 'ENOENT' });
         });
+
+        it('keeps native thresholds from the last directive and accepts inline comments', async () => {
+            await writeFile(
+                configPath,
+                '## apcupsd.conf v1.1 ##\nTIMEOUT 5\ntimeout 20\nMinuTes 15 # reserve\n'
+            );
+            await writeFile(settingsPath, 'SERVICE="disable"\n');
+
+            expect(await service.getCurrentConfig()).toMatchObject({ MINUTES: 15, TIMEOUT: 20 });
+            await service.configureUPS({ batteryLevel: 50, timeout: 30 });
+
+            const contents = await readFile(configPath, 'utf-8');
+            expect(contents.match(/^timeout .+$/gim)).toEqual(['TIMEOUT 30']);
+            expect(contents).toContain('MINUTES 15');
+            expect(await readFile(settingsPath, 'utf-8')).toContain('MINUTES="15"');
+        });
+
+        it('restarts an originally running daemon if stop verification fails after stopping it', async () => {
+            running = true;
+            const original = await readFile(configPath, 'utf-8');
+            const probe = service['isUPSServiceRunning'].bind(service);
+            let probes = 0;
+            service['isUPSServiceRunning'] = async () => {
+                if (++probes === 2) throw new Error('Stop verification timed out');
+                return probe();
+            };
+
+            await expect(service.configureUPS({ batteryLevel: 30 })).rejects.toThrow(
+                /Stop verification/
+            );
+            expect(await readFile(configPath, 'utf-8')).toBe(original);
+            expect(running).toBe(true);
+        });
+
+        it.each([false, true])(
+            'restores the prior daemon state after a failed start probe (running=%s)',
+            async (wasRunning) => {
+                running = wasRunning;
+                const original = await readFile(configPath, 'utf-8');
+                const probe = service['isUPSServiceRunning'].bind(service);
+                let probes = 0;
+                service['isUPSServiceRunning'] = async () => {
+                    if (++probes === (wasRunning ? 3 : 2))
+                        throw new Error('Start verification timed out');
+                    return probe();
+                };
+
+                await expect(service.configureUPS({ service: UPSServiceState.ENABLE })).rejects.toThrow(
+                    /Start verification/
+                );
+                expect(mockExeca).toHaveBeenCalledWith(
+                    '/etc/rc.d/rc.apcupsd',
+                    ['stop'],
+                    expect.anything()
+                );
+                expect(await readFile(configPath, 'utf-8')).toBe(original);
+                await expect(readFile(settingsPath)).rejects.toMatchObject({ code: 'ENOENT' });
+                expect(running).toBe(wasRunning);
+            }
+        );
+
+        it('waits for the paired settings write before reading the configuration', async () => {
+            const reachedSettings = Promise.withResolvers<void>();
+            const resumeSettings = Promise.withResolvers<void>();
+            const write = service['writeFileAtomically'].bind(service);
+            service['writeFileAtomically'] = async (path, contents) => {
+                if (path === settingsPath) {
+                    reachedSettings.resolve();
+                    await resumeSettings.promise;
+                }
+                await write(path, contents);
+            };
+
+            const save = service.configureUPS({ batteryLevel: 40 });
+            await reachedSettings.promise;
+            const read = service.getCurrentConfig();
+            resumeSettings.resolve();
+            await save;
+            expect(await read).toMatchObject({ SERVICE: 'disable', BATTERYLEVEL: 40 });
+        });
     });
 
     describe('getUPSData', () => {
