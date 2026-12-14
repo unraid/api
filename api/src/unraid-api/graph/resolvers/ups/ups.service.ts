@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { readFile, writeFile } from 'fs/promises';
+import { readFile, stat, writeFile } from 'fs/promises';
 
+import { writeFile as atomicWriteFile } from 'atomically';
 import { execa } from 'execa';
 import { z } from 'zod';
 
@@ -279,7 +280,8 @@ export class UPSService {
 
         // Write the modified content
         try {
-            await writeFile(this.rc6Path, modifiedContent, 'utf-8');
+            const { mode } = await stat(this.rc6Path);
+            await atomicWriteFile(this.rc6Path, modifiedContent, { encoding: 'utf-8', mode });
             this.logger.debug(
                 enableKillPower ? 'Added killpower to rc.6' : 'Removed killpower from rc.6'
             );
