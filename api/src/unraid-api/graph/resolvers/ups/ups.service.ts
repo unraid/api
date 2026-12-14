@@ -52,6 +52,7 @@ export class UPSService {
     private readonly logger = new Logger(UPSService.name);
     private readonly configPath = '/etc/apcupsd/apcupsd.conf';
     private rc6Path = '/etc/rc.d/rc.6'; // Made non-readonly for testing
+    private configurationQueue: Promise<void> = Promise.resolve();
 
     async getUPSData(): Promise<UPSData> {
         try {
@@ -72,7 +73,13 @@ export class UPSService {
         }
     }
 
-    async configureUPS(config: UPSConfigInput): Promise<void> {
+    configureUPS(config: UPSConfigInput): Promise<void> {
+        const operation = this.configurationQueue.then(() => this.applyConfiguration(config));
+        this.configurationQueue = operation.catch(() => undefined);
+        return operation;
+    }
+
+    private async applyConfiguration(config: UPSConfigInput): Promise<void> {
         try {
             const currentConfig = await this.getCurrentConfig();
             const mergedConfig = this.mergeConfigurations(config, currentConfig);
