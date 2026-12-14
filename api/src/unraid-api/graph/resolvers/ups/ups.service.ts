@@ -234,8 +234,7 @@ export class UPSService {
     private async configureKillPower(
         config: ReturnType<typeof this.mergeConfigurations>
     ): Promise<void> {
-        // Only configure killpower if service is enabled
-        if (config.service !== 'enable') {
+        if (config.service !== 'enable' && config.killUps === 'yes') {
             this.logger.debug('Skipping killpower configuration: service is not enabled');
             return;
         }
