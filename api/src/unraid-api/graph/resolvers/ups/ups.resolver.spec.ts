@@ -69,6 +69,26 @@ describe('UPSResolver', () => {
         });
     });
 
+    it('returns no device when telemetry is unavailable', async () => {
+        vi.mocked(service.getUPSData).mockResolvedValue(null);
+        await expect(resolver.upsDevices()).resolves.toEqual([]);
+        await expect(resolver.upsDeviceById('ups1')).resolves.toBeNull();
+    });
+
+    it('keeps a reported connection status when the UPS has no model name', async () => {
+        vi.mocked(service.getUPSData).mockResolvedValue({ STATUS: 'COMMLOST' });
+        await expect(resolver.upsDeviceById('ups1')).resolves.toMatchObject({
+            model: 'Unknown',
+            status: 'COMMLOST',
+        });
+    });
+
+    it('saves settings without publishing a device when telemetry is unavailable', async () => {
+        vi.mocked(service.getUPSData).mockResolvedValue(null);
+        await expect(resolver.configureUps({})).resolves.toBe(true);
+        expect(pubSub.publish).not.toHaveBeenCalled();
+    });
+
     describe('configureUps', () => {
         it('should call the configureUPS service method with full config and return true', async () => {
             const config: UPSConfigInput = {

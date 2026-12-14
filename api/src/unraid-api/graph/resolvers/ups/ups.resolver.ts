@@ -33,8 +33,8 @@ export class UPSResolver {
         return {
             id,
             name: upsData.MODEL || 'My UPS',
-            model: upsData.MODEL || 'APC Back-UPS Pro 1500',
-            status: upsData.STATUS || 'Online',
+            model: upsData.MODEL || 'Unknown',
+            status: upsData.STATUS,
             battery: {
                 chargeLevel: parseInt(upsData.BCHARGE || '100', 10),
                 // Convert TIMELEFT from minutes (apcupsd format) to seconds
@@ -58,8 +58,7 @@ export class UPSResolver {
     })
     async upsDevices(): Promise<UPSDevice[]> {
         const upsData = await this.upsService.getUPSData();
-        // Assuming single UPS for now, but this could be expanded to support multiple devices
-        return [this.createUPSDevice(upsData, upsData.MODEL || 'ups1')];
+        return upsData ? [this.createUPSDevice(upsData, upsData.MODEL || 'ups1')] : [];
     }
 
     @Query(() => UPSDevice, { nullable: true })
@@ -69,8 +68,7 @@ export class UPSResolver {
     })
     async upsDeviceById(@Args('id') id: string): Promise<UPSDevice | null> {
         const upsData = await this.upsService.getUPSData();
-        const deviceId = upsData.MODEL || 'ups1';
-        if (id === deviceId) {
+        if (upsData && id === (upsData.MODEL || 'ups1')) {
             return this.createUPSDevice(upsData, id);
         }
         return null;
@@ -111,8 +109,10 @@ export class UPSResolver {
         await this.upsService.configureUPS(config);
         try {
             const updatedData = await this.upsService.getUPSData();
-            const newDevice = this.createUPSDevice(updatedData, updatedData.MODEL || 'ups1');
-            await this.pubSub.publish('upsUpdates', { upsUpdates: newDevice });
+            if (updatedData) {
+                const newDevice = this.createUPSDevice(updatedData, updatedData.MODEL || 'ups1');
+                await this.pubSub.publish('upsUpdates', { upsUpdates: newDevice });
+            }
         } catch (error) {
             this.logger.debug('UPS configuration saved; current device data is unavailable', error);
         }

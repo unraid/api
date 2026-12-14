@@ -1,16 +1,17 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { open, readFile, realpath, rename, rm, stat, writeFile } from 'fs/promises';
+import type { Stats } from 'node:fs';
+import { mkdir, open, readFile, realpath, rename, rm, stat } from 'fs/promises';
 import { randomUUID } from 'node:crypto';
+import { dirname } from 'node:path';
 
 import { execa } from 'execa';
 import { z } from 'zod';
 
-import { fileExists } from '@app/core/utils/files/file-exists.js';
 import { UPSCableType, UPSConfigInput } from '@app/unraid-api/graph/resolvers/ups/ups.inputs.js';
 
 const UPSSchema = z.object({
-    MODEL: z.string().optional(),
-    STATUS: z.string().optional(),
+    MODEL: z.string().trim().optional(),
+    STATUS: z.string().trim().min(1),
     BCHARGE: z.string().optional(),
     TIMELEFT: z.string().optional(),
     LINEV: z.string().optional(),
@@ -40,6 +41,14 @@ const UPSConfigSchema = z.object({
 
 export type UPSConfig = z.infer<typeof UPSConfigSchema>;
 
+const APCUPSD_HEADER = '## apcupsd.conf v1.1 ##';
+const DAEMON_DIRECTIVE = /^[ \t]*([A-Z_]+)(?:[ \t]+(.*))?$/;
+const SAVED_SETTING = /^[ \t]*([A-Z_]+)=(.*)$/;
+const NUMBER_SETTINGS = ['OVERRIDE_UPS_CAPACITY', 'BATTERYLEVEL', 'MINUTES', 'TIMEOUT'];
+const WEBGUI_ONLY_SETTINGS = ['SERVICE', 'KILLUPS', 'CUSTOMUPSCABLE', 'OVERRIDE_UPS_CAPACITY'];
+
+type ConfigFileUpdate = { path: string; previous: string | null; contents: string };
+
 export function getCustomUpsCable(config: UPSConfig): string | undefined {
     if (config.UPSCABLE === UPSCableType.CUSTOM) {
         return config.CUSTOMUPSCABLE;
@@ -52,25 +61,22 @@ export function getCustomUpsCable(config: UPSConfig): string | undefined {
 export class UPSService {
     private readonly logger = new Logger(UPSService.name);
     private readonly configPath = '/etc/apcupsd/apcupsd.conf';
+    private readonly settingsPath = '/boot/config/plugins/dynamix.apcupsd/dynamix.apcupsd.cfg';
     private rc6Path = '/etc/rc.d/rc.6'; // Made non-readonly for testing
     private configurationQueue: Promise<void> = Promise.resolve();
 
-    async getUPSData(): Promise<UPSData> {
+    async getUPSData(): Promise<UPSData | null> {
         try {
-            const { stdout } = await execa('/sbin/apcaccess', [], {
+            const { exitCode, stdout } = await execa('/sbin/apcaccess', [], {
+                reject: false,
                 timeout: 10000,
-                reject: false, // Handle errors manually
             });
-            if (!stdout || stdout.trim().length === 0) {
-                throw new Error('No UPS data returned from apcaccess');
-            }
-            const parsedData = this.parseUPSData(stdout);
-            return UPSSchema.parse(parsedData);
+            if (exitCode !== 0) return null;
+            const result = UPSSchema.safeParse(this.parseUPSData(stdout));
+            return result.success ? result.data : null;
         } catch (error) {
-            this.logger.error('Error getting UPS data:', error);
-            throw new Error(
-                `Failed to get UPS data: ${error instanceof Error ? error.message : String(error)}`
-            );
+            this.logger.debug('UPS telemetry is unavailable', error);
+            return null;
         }
     }
 
@@ -82,27 +88,79 @@ export class UPSService {
 
     private async applyConfiguration(config: UPSConfigInput): Promise<void> {
         try {
-            const currentConfig = await this.getCurrentConfig();
+            const [nativeContents, savedContents, rc6Contents] = await Promise.all([
+                this.readFileIfExists(this.configPath),
+                this.readFileIfExists(this.settingsPath),
+                this.readFileIfExists(this.rc6Path),
+            ]);
+            const currentConfig = this.parseConfiguration(nativeContents, savedContents);
             const mergedConfig = this.mergeConfigurations(config, currentConfig);
-
             this.validateConfiguration(mergedConfig);
 
-            const rc6Content =
-                mergedConfig.service !== 'enable' && mergedConfig.killUps === 'yes'
-                    ? null
-                    : await this.readFileIfExists(this.rc6Path);
-
-            await this.stopUPSService();
-
-            const newConfig = this.prepareConfigObject(mergedConfig, currentConfig);
-
-            await this.writeConfigurationWithBackup(newConfig, currentConfig);
-
-            await this.configureKillPower(mergedConfig, rc6Content);
-
-            if (mergedConfig.service === 'enable') {
-                await this.startUPSService();
+            const {
+                service,
+                upsCable,
+                customUpsCable,
+                upsType,
+                device,
+                batteryLevel,
+                minutes,
+                timeout,
+                killUps,
+                overrideUpsCapacity,
+            } = mergedConfig;
+            const nativeSettings = {
+                UPSCABLE: upsCable === UPSCableType.CUSTOM ? customUpsCable : upsCable,
+                UPSTYPE: upsType,
+                DEVICE: device,
+                BATTERYLEVEL: batteryLevel,
+                MINUTES: minutes,
+                TIMEOUT: timeout,
+            };
+            const savedSettings = {
+                ...nativeSettings,
+                UPSCABLE: upsCable,
+                CUSTOMUPSCABLE: upsCable === UPSCableType.CUSTOM ? customUpsCable : '',
+                OVERRIDE_UPS_CAPACITY: overrideUpsCapacity ?? '',
+                SERVICE: service,
+                KILLUPS: killUps,
+            };
+            const nativeConfig = this.updateNativeConfig(nativeContents, nativeSettings);
+            const savedConfig = this.updateConfigLines(
+                savedContents ?? '',
+                SAVED_SETTING,
+                new Map(
+                    Object.entries(savedSettings).map(([key, value]) => [
+                        key,
+                        `${key}="${this.escapeSavedValue(value ?? '')}"`,
+                    ])
+                )
+            );
+            const updates: ConfigFileUpdate[] = [
+                { path: this.configPath, previous: nativeContents, contents: nativeConfig },
+                { path: this.settingsPath, previous: savedContents, contents: savedConfig },
+            ];
+            if (rc6Contents !== null) {
+                const killPowerEnabled = service === 'enable' && killUps === 'yes';
+                updates.push({
+                    path: this.rc6Path,
+                    previous: rc6Contents,
+                    contents: this.updateShutdownScript(rc6Contents, killPowerEnabled),
+                });
             }
+
+            if (savedContents === null) {
+                try {
+                    await mkdir(dirname(this.settingsPath));
+                } catch (error) {
+                    if (!this.hasErrorCode(error, 'EEXIST')) throw error;
+                }
+            }
+
+            const wasRunning = await this.isUPSServiceRunning();
+            if (wasRunning) await this.stopUPSService();
+
+            await this.writeConfiguration(updates, wasRunning, service === 'enable');
         } catch (error) {
             this.logger.error('Error configuring UPS:', error);
             throw new Error(
@@ -142,303 +200,228 @@ export class UPSService {
         }
     }
 
+    private async isUPSServiceRunning(): Promise<boolean> {
+        const { exitCode } = await execa('/usr/bin/pgrep', ['-x', 'apcupsd'], {
+            reject: false,
+            timeout: 10000,
+        });
+        if (exitCode === 0) return true;
+        if (exitCode === 1) return false;
+        throw new Error('Could not determine whether apcupsd is running');
+    }
+
     private async stopUPSService(): Promise<void> {
-        try {
-            await execa('/etc/rc.d/rc.apcupsd', ['stop'], { timeout: 10000 });
-        } catch (error) {
-            const probe = await execa('/usr/bin/pgrep', ['-x', 'apcupsd'], {
-                reject: false,
-                timeout: 10000,
-            });
-            if (probe.exitCode !== 1) {
-                throw new Error('Could not confirm that the UPS service stopped');
-            }
-            this.logger.debug('UPS service is already stopped:', error);
+        await execa('/etc/rc.d/rc.apcupsd', ['stop'], { timeout: 10000, reject: false });
+        if (await this.isUPSServiceRunning()) {
+            throw new Error('Could not confirm that the UPS service stopped');
         }
     }
 
     private async startUPSService(): Promise<void> {
-        try {
-            await execa('/etc/rc.d/rc.apcupsd', ['start'], { timeout: 10000 });
-            this.logger.debug('Successfully started apcupsd service');
-        } catch (error) {
-            this.logger.error('Failed to start apcupsd service:', error);
-            throw new Error(
-                `Configuration written successfully, but failed to start service: ${error instanceof Error ? error.message : String(error)}`
-            );
+        await execa('/etc/rc.d/rc.apcupsd', ['start'], { timeout: 10000 });
+        if (!(await this.isUPSServiceRunning())) {
+            throw new Error('apcupsd did not start');
         }
     }
 
-    private prepareConfigObject(
-        mergedConfig: ReturnType<typeof this.mergeConfigurations>,
-        currentConfig: UPSConfig
-    ): Partial<UPSConfig> {
-        const cable =
-            mergedConfig.upsCable === 'custom' ? mergedConfig.customUpsCable : mergedConfig.upsCable;
-
-        const newConfig: Partial<UPSConfig> = {
-            NISIP: currentConfig.NISIP || '0.0.0.0',
-            SERVICE: mergedConfig.service,
-            UPSTYPE: mergedConfig.upsType,
-            DEVICE: mergedConfig.device || '',
-            BATTERYLEVEL: mergedConfig.batteryLevel,
-            MINUTES: mergedConfig.minutes,
-            TIMEOUT: mergedConfig.timeout,
-            UPSCABLE: cable,
-            KILLUPS: mergedConfig.killUps,
-            NETSERVER: currentConfig.NETSERVER,
-            UPSNAME: currentConfig.UPSNAME,
-            MODELNAME: currentConfig.MODELNAME,
-        };
-
-        if (
-            mergedConfig.overrideUpsCapacity !== undefined &&
-            mergedConfig.overrideUpsCapacity !== null
-        ) {
-            newConfig.OVERRIDE_UPS_CAPACITY = mergedConfig.overrideUpsCapacity;
-        }
-
-        return newConfig;
-    }
-
-    private async writeConfigurationWithBackup(
-        newConfig: Partial<UPSConfig>,
-        currentConfig: UPSConfig
+    private async writeConfiguration(
+        updates: ConfigFileUpdate[],
+        wasRunning: boolean,
+        shouldStart: boolean
     ): Promise<void> {
-        const backupPath = `${this.configPath}.backup`;
-
-        await this.createBackup(backupPath);
-
-        const configContent = this.generateApcupsdConfig(newConfig, currentConfig);
-
+        const applied: ConfigFileUpdate[] = [];
         try {
-            await writeFile(this.configPath, configContent, 'utf-8');
-            this.logger.debug('Successfully wrote new UPS configuration');
+            const nativeConfig = updates[0];
+            if (nativeConfig.previous !== null && nativeConfig.previous !== nativeConfig.contents) {
+                await this.writeFileAtomically(`${nativeConfig.path}.backup`, nativeConfig.previous);
+            }
+            for (const update of updates) {
+                if (update.previous === update.contents) continue;
+                await this.writeFileAtomically(update.path, update.contents);
+                applied.push(update);
+            }
+            if (shouldStart) await this.startUPSService();
         } catch (error) {
-            await this.restoreBackup(backupPath);
+            let restored = true;
+            for (const { path, previous } of applied.reverse()) {
+                try {
+                    if (previous === null) {
+                        await rm(path);
+                    } else {
+                        await this.writeFileAtomically(path, previous);
+                    }
+                } catch (restoreError) {
+                    restored = false;
+                    this.logger.error(`Failed to restore UPS file ${path}`, restoreError);
+                }
+            }
+            if (restored && wasRunning) {
+                try {
+                    await this.startUPSService();
+                } catch (startError) {
+                    this.logger.error(
+                        'Failed to restart apcupsd after restoring configuration',
+                        startError
+                    );
+                }
+            }
             throw error;
         }
     }
 
-    private async createBackup(backupPath: string): Promise<void> {
+    private async writeFileAtomically(path: string, contents: string): Promise<void> {
+        let target = path;
+        let metadata: Stats | undefined;
         try {
-            if (await fileExists(this.configPath)) {
-                const currentContent = await readFile(this.configPath, 'utf-8');
-                await writeFile(backupPath, currentContent, 'utf-8');
-                this.logger.debug(`Backed up current config to ${backupPath}`);
-            }
+            target = await realpath(path);
+            metadata = await stat(target);
         } catch (error) {
-            this.logger.warn('Failed to create config backup:', error);
+            if (!this.hasErrorCode(error, 'ENOENT')) throw error;
         }
-    }
 
-    private async restoreBackup(backupPath: string): Promise<void> {
+        const temporaryPath = `${target}.${randomUUID()}.tmp`;
+        const handle = await open(temporaryPath, 'wx', metadata?.mode ?? 0o600);
         try {
-            if (await fileExists(backupPath)) {
-                const backupContent = await readFile(backupPath, 'utf-8');
-                await writeFile(this.configPath, backupContent, 'utf-8');
-                this.logger.warn('Restored config from backup after write failure');
-            }
-        } catch (restoreError) {
-            this.logger.error('Failed to restore config backup:', restoreError);
-        }
-    }
-
-    private async configureKillPower(
-        config: ReturnType<typeof this.mergeConfigurations>,
-        content: string | null
-    ): Promise<void> {
-        if (config.service !== 'enable' && config.killUps === 'yes') {
-            this.logger.debug('Skipping killpower configuration: service is not enabled');
-            return;
-        }
-
-        const shouldEnableKillPower = config.killUps === 'yes';
-
-        await this.modifyRc6File(shouldEnableKillPower, content);
-    }
-
-    private async modifyRc6File(enableKillPower: boolean, content: string | null): Promise<void> {
-        if (content === null) {
-            this.logger.debug(`Skipping killpower configuration: ${this.rc6Path} not found`);
-            return;
-        }
-
-        const killPowerCommand = '/etc/apcupsd/apccontrol killpower; /sbin/poweroff';
-        const normalPoweroff = '/sbin/poweroff';
-        const hasKillPower = content.includes('apccontrol killpower');
-
-        // Check if modification is needed
-        if (enableKillPower && hasKillPower) {
-            this.logger.debug('Killpower already enabled in rc.6');
-            return;
-        }
-        if (!enableKillPower && !hasKillPower) {
-            this.logger.debug('Killpower already disabled in rc.6');
-            return;
-        }
-
-        // Modify content
-        const modifiedContent = enableKillPower
-            ? content.replace(normalPoweroff, killPowerCommand)
-            : content.replace(killPowerCommand, normalPoweroff);
-
-        // Write the modified content
-        try {
-            const target = await realpath(this.rc6Path);
-            const { mode, uid, gid } = await stat(target);
-            const temporaryPath = `${target}.${randomUUID()}.tmp`;
-            const temporaryFile = await open(temporaryPath, 'wx', mode);
             try {
-                try {
-                    await temporaryFile.writeFile(modifiedContent, 'utf-8');
-                    if (
-                        (await temporaryFile.stat()).size !== Buffer.byteLength(modifiedContent, 'utf-8')
-                    ) {
-                        throw new Error('Incomplete shutdown script write');
-                    }
-                    await temporaryFile.chown(uid, gid);
-                    await temporaryFile.chmod(mode);
-                    await temporaryFile.sync();
-                } finally {
-                    await temporaryFile.close();
+                await handle.writeFile(contents, 'utf-8');
+                const written = await handle.stat();
+                if (written.size !== Buffer.byteLength(contents, 'utf-8')) {
+                    throw new Error(`Incomplete write to ${path}`);
                 }
-                await rename(temporaryPath, target);
+                if (metadata && (written.uid !== metadata.uid || written.gid !== metadata.gid)) {
+                    await handle.chown(metadata.uid, metadata.gid);
+                }
+                if (metadata && written.mode !== metadata.mode) {
+                    await handle.chmod(metadata.mode);
+                }
+                await handle.sync();
             } finally {
-                await rm(temporaryPath, { force: true });
+                await handle.close();
             }
-            this.logger.debug(
-                enableKillPower ? 'Added killpower to rc.6' : 'Removed killpower from rc.6'
-            );
-        } catch (error) {
-            const action = enableKillPower ? 'enable' : 'disable';
-            this.logger.error(`Failed to update rc.6 for killpower ${action}:`, error);
-            throw new Error(
-                `Failed to ${action} killpower in ${this.rc6Path}: ${error instanceof Error ? error.message : String(error)}`
-            );
+            await rename(temporaryPath, target);
+        } finally {
+            await rm(temporaryPath, { force: true });
         }
+    }
+
+    private updateShutdownScript(content: string, enabled: boolean): string {
+        const poweroff = '/sbin/poweroff';
+        const killPower = '/etc/apcupsd/apccontrol killpower; /sbin/poweroff';
+        if (!enabled) return content.replace(killPower, poweroff);
+        if (content.includes(killPower)) return content;
+        return content.replace(poweroff, killPower);
+    }
+
+    private hasErrorCode(error: unknown, code: string): boolean {
+        return error instanceof Error && 'code' in error && error.code === code;
     }
 
     private async readFileIfExists(path: string): Promise<string | null> {
         try {
             return await readFile(path, 'utf-8');
         } catch (error) {
-            if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
+            if (this.hasErrorCode(error, 'ENOENT')) {
                 return null;
             }
             throw error;
         }
     }
 
-    private parseUPSData(data: string): any {
-        return data
-            .split('\n')
-            .map((line) => line.split(': '))
-            .filter((parts) => parts.length === 2 && parts[0] && parts[1])
-            .reduce(
-                (upsData, [key, value]) => {
-                    upsData[key.trim()] = value.trim();
-                    return upsData;
-                },
-                {} as Record<string, string>
-            );
+    private parseUPSData(data: string): Record<string, string> {
+        const readings: Record<string, string> = {};
+        for (const line of data.split('\n')) {
+            const match = /^([A-Z]+)[ \t]*:[ \t]*(.+)$/.exec(line);
+            if (match) readings[match[1]] = match[2].trim();
+        }
+        return readings;
     }
 
     async getCurrentConfig(): Promise<UPSConfig> {
-        try {
-            const configContent = await this.readFileIfExists(this.configPath);
-            if (!configContent) {
-                this.logger.warn(`UPS config file not found at ${this.configPath}`);
-                return {};
-            }
-
-            const config = this.parseApcupsdConfig(configContent);
-            return UPSConfigSchema.parse(config);
-        } catch (error) {
-            this.logger.error('Error reading UPS config:', error);
-            throw new Error(
-                `Failed to read UPS config: ${error instanceof Error ? error.message : String(error)}`
-            );
-        }
-    }
-
-    private parseApcupsdConfig(content: string): Record<string, any> {
-        const numericDirectives = new Set([
-            'OVERRIDE_UPS_CAPACITY',
-            'BATTERYLEVEL',
-            'MINUTES',
-            'TIMEOUT',
+        const [nativeContents, savedContents] = await Promise.all([
+            this.readFileIfExists(this.configPath),
+            this.readFileIfExists(this.settingsPath),
         ]);
-        return content
-            .split('\n')
-            .map((line) => line.trim())
-            .filter((line) => line && !line.startsWith('#'))
-            .map((line) => line.match(/^([A-Z_]+)\s+(.+)$/))
-            .filter((match): match is RegExpMatchArray => match !== null)
-            .reduce(
-                (config, match) => {
-                    const [, directive, value] = match;
-                    let parsedValue = value.trim();
-
-                    // Remove quotes if present
-                    if (parsedValue.startsWith('"') && parsedValue.endsWith('"')) {
-                        parsedValue = parsedValue.slice(1, -1);
-                    }
-
-                    // Convert numeric values
-                    config[directive] =
-                        numericDirectives.has(directive) && /^\d+$/.test(parsedValue)
-                            ? parseInt(parsedValue, 10)
-                            : parsedValue;
-
-                    return config;
-                },
-                {} as Record<string, any>
-            );
+        return this.parseConfiguration(nativeContents, savedContents);
     }
 
-    private generateApcupsdConfig(config: Partial<UPSConfig>, existingConfig: UPSConfig): string {
-        // Merge with existing config, new values override existing ones
-        const mergedConfig = { ...existingConfig, ...config };
+    private parseConfiguration(nativeContents: string | null, savedContents: string | null): UPSConfig {
+        const values: Record<string, number | string> = {};
+        for (const [text, pattern] of [
+            [nativeContents ?? '', DAEMON_DIRECTIVE],
+            [savedContents ?? '', SAVED_SETTING],
+        ] as const) {
+            for (const line of text.split(/\r?\n/)) {
+                const match = pattern.exec(line);
+                if (!match) continue;
+                const [, key, raw = ''] = match;
+                const value = raw.trim();
+                const unquoted =
+                    value.startsWith('"') && value.endsWith('"')
+                        ? value.slice(1, -1).replace(/\\(["$\\])/g, '$1')
+                        : value;
+                if (NUMBER_SETTINGS.includes(key)) {
+                    if (unquoted === '') {
+                        delete values[key];
+                    } else if (/^-?\d+$/.test(unquoted)) {
+                        values[key] = Number(unquoted);
+                    }
+                } else {
+                    values[key] = unquoted;
+                }
+            }
+        }
+        return UPSConfigSchema.parse(values);
+    }
 
-        // Define the order of directives
-        const orderedDirectives = [
-            'UPSNAME',
-            'UPSCABLE',
-            'UPSTYPE',
-            'DEVICE',
-            'BATTERYLEVEL',
-            'MINUTES',
-            'TIMEOUT',
-            'NETSERVER',
-            'NISIP',
-            'MODELNAME',
-        ];
+    private escapeSavedValue(value: string | number): string {
+        const text = String(value);
+        // WebGUI parses the file as INI and sources it as shell during boot.
+        if (text.includes('\0') || /[\r\n`]/.test(text)) {
+            throw new Error('UPS settings contain unsupported characters');
+        }
+        return text.replace(/["$\\]/g, '\\$&');
+    }
 
+    private updateNativeConfig(
+        existing: string | null,
+        values: Record<string, string | number | undefined>
+    ): string {
+        const contents = (existing ?? '').replace(
+            /^# APC UPS Configuration File\r?\n# Generated by Unraid API\r?\n(?:\r?\n)?/,
+            ''
+        );
+        const withHeader = contents.startsWith('## apcupsd.conf ')
+            ? contents
+            : `${APCUPSD_HEADER}\n${contents}`;
+        const directives = new Map<string, string | null>(
+            WEBGUI_ONLY_SETTINGS.map((key) => [key, null])
+        );
+        for (const [key, value] of Object.entries(values)) {
+            if (value !== undefined) directives.set(key, `${key} ${value}`);
+        }
+        return this.updateConfigLines(withHeader, DAEMON_DIRECTIVE, directives);
+    }
+
+    private updateConfigLines(
+        contents: string,
+        pattern: RegExp,
+        updates: Map<string, string | null>
+    ): string {
         const lines: string[] = [];
-        lines.push('# APC UPS Configuration File');
-        lines.push('# Generated by Unraid API');
-        lines.push('');
-
-        // Add ordered directives first
-        for (const directive of orderedDirectives) {
-            if (mergedConfig[directive] !== undefined) {
-                const value = mergedConfig[directive];
-                lines.push(
-                    `${directive} ${typeof value === 'string' && value.includes(' ') ? `"${value}"` : value}`
-                );
+        const replaced = new Set<string>();
+        for (const line of contents.replace(/\r?\n$/, '').split(/\r?\n/)) {
+            const key = pattern.exec(line)?.[1];
+            if (!key || !updates.has(key)) {
+                if (line || contents) lines.push(line);
+                continue;
             }
+            const value = updates.get(key);
+            if (value && !replaced.has(key)) lines.push(value);
+            replaced.add(key);
         }
-
-        // Add any remaining directives not in the ordered list
-        for (const [directive, value] of Object.entries(mergedConfig)) {
-            if (!orderedDirectives.includes(directive as any) && value !== undefined) {
-                lines.push(
-                    `${directive} ${typeof value === 'string' && value.includes(' ') ? `"${value}"` : value}`
-                );
-            }
+        for (const [key, value] of updates) {
+            if (value && !replaced.has(key)) lines.push(value);
         }
-
         return lines.join('\n') + '\n';
     }
 }
