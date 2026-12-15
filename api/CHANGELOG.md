@@ -1,5 +1,12 @@
 # Changelog
 
+## [4.37.15](https://github.com/unraid/api/compare/v4.37.14...v4.37.15) (2026-12-15)
+
+
+### Bug Fixes
+
+* **ups:** save valid daemon settings and report real status ([#2167](https://github.com/unraid/api/issues/2167)) ([9cc1464](https://github.com/unraid/api/commit/9cc14647518945bf2f9738739847affbf378e243))
+
 ## [4.37.14](https://github.com/unraid/api/compare/v4.37.13...v4.37.14) (2026-12-15)
 
 
