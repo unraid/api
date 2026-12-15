@@ -1,5 +1,13 @@
 # Changelog
 
+## [4.37.13](https://github.com/unraid/api/compare/v4.37.12...v4.37.13) (2026-12-10)
+
+
+### Bug Fixes
+
+* **auth:** read WebGUI session fields consistently ([#2164](https://github.com/unraid/api/issues/2164)) ([dfb9ce2](https://github.com/unraid/api/commit/dfb9ce266516ff258d1307f9c301fd63974fe1df))
+* **plugin:** preserve downgrade compatibility across OS handlers ([#2093](https://github.com/unraid/api/issues/2093)) ([3c198aa](https://github.com/unraid/api/commit/3c198aa86a5fb74fa64ec661d493fec1c29f6d00))
+
 ## [4.37.12](https://github.com/unraid/api/compare/v4.37.11...v4.37.12) (2026-11-17)
 
 

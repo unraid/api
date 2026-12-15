@@ -4,6 +4,7 @@ import { join } from 'path';
 
 import { fileExists } from '@app/core/utils/files/file-exists.js';
 import { getters } from '@app/store/index.js';
+import { hasAuthenticatedSession } from '@app/unraid-api/auth/php-session.js';
 import { batchProcess } from '@app/utils.js';
 
 /** token for dependency injection of a session cookie options object */
@@ -67,7 +68,8 @@ export class CookieService {
             return false;
         }
         try {
-            const sessionData = await readFile(sessionFile, 'ascii');
+            // PHP string lengths count bytes, so preserve one character per byte.
+            const sessionData = await readFile(sessionFile, 'latin1');
             return this.isSessionValid(sessionData);
         } catch (e) {
             this.logger.error(e, 'Error reading session file');
@@ -76,7 +78,7 @@ export class CookieService {
     }
 
     private isSessionValid(sessionData: string): boolean {
-        return sessionData.includes('unraid_login') && sessionData.includes('unraid_user');
+        return hasAuthenticatedSession(sessionData);
     }
 
     /**
@@ -113,7 +115,7 @@ export class CookieService {
                 continue;
             }
             try {
-                const sessionData = await readFile(join(this.opts.sessionDir, sessionFile), 'ascii');
+                const sessionData = await readFile(join(this.opts.sessionDir, sessionFile), 'latin1');
                 if (this.isSessionValid(sessionData)) {
                     return sessionFile.replace('sess_', '');
                 }
