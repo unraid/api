@@ -1,5 +1,14 @@
 # Changelog
 
+## [4.37.14](https://github.com/unraid/api/compare/v4.37.13...v4.37.14) (2026-12-15)
+
+
+### Bug Fixes
+
+* **api:** keep bulk notification archive from stalling the API ([#2155](https://github.com/unraid/api/issues/2155)) ([b9969a3](https://github.com/unraid/api/commit/b9969a321c04508853c4ebb6cf795a431666e7dd))
+* **api:** preserve OIDC client identity and reject repeated query parameters ([#2128](https://github.com/unraid/api/issues/2128)) ([1cfbc55](https://github.com/unraid/api/commit/1cfbc552d0e4e43ec8e193df22a8bd161e0dbab1))
+* **auth:** apply resolver permissions ([#2148](https://github.com/unraid/api/issues/2148)) ([338913b](https://github.com/unraid/api/commit/338913be7c2488ef9361f84eba0527237808179c))
+
 ## [4.37.13](https://github.com/unraid/api/compare/v4.37.12...v4.37.13) (2026-12-10)
 
 
