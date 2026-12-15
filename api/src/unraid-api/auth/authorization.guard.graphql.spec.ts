@@ -122,7 +122,7 @@ describe('GraphQL authorization boundary', () => {
     };
     const ups = {
         configureUPS: vi.fn(async () => undefined),
-        getUPSData: vi.fn(async () => ({ MODEL: 'test-ups' })),
+        getUPSData: vi.fn(async () => ({ MODEL: 'test-ups', STATUS: 'ONLINE' })),
     };
     const userSettings = {
         getAllValues: vi.fn(async () => ({ sso: { providers: [provider] } })),
