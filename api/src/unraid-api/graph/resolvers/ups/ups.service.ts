@@ -43,6 +43,7 @@ export type UPSConfig = z.infer<typeof UPSConfigSchema>;
 
 const APCUPSD_HEADER = '## apcupsd.conf v1.1 ##';
 const DAEMON_DIRECTIVE = /^[ \t]*([A-Z_]+)(?:[ \t]+(.*))?$/i;
+const DAEMON_COMMENT = /[ \t]*#.*$/;
 const SAVED_SETTING = /^[ \t]*([A-Z_]+)=(.*)$/;
 const NUMBER_SETTINGS = ['OVERRIDE_UPS_CAPACITY', 'BATTERYLEVEL', 'MINUTES', 'TIMEOUT'];
 const WEBGUI_ONLY_SETTINGS = ['SERVICE', 'KILLUPS', 'CUSTOMUPSCABLE', 'OVERRIDE_UPS_CAPACITY'];
@@ -236,8 +237,12 @@ export class UPSService {
     ): Promise<void> {
         const applied: ConfigFileUpdate[] = [];
         let startAttempted = false;
+        let stopConfirmed = !wasRunning;
         try {
-            if (wasRunning) await this.stopUPSService();
+            if (wasRunning) {
+                await this.stopUPSService();
+                stopConfirmed = true;
+            }
             const nativeConfig = updates[0];
             if (nativeConfig.previous !== null && nativeConfig.previous !== nativeConfig.contents) {
                 await this.writeFileAtomically(`${nativeConfig.path}.backup`, nativeConfig.previous);
@@ -249,20 +254,20 @@ export class UPSService {
             }
             if (shouldStart) {
                 startAttempted = true;
+                stopConfirmed = false;
                 await this.startUPSService();
             }
         } catch (error) {
+            let recoveryComplete = true;
             if (startAttempted) {
                 try {
                     await this.stopUPSService();
+                    stopConfirmed = true;
                 } catch (stopError) {
+                    recoveryComplete = false;
                     this.logger.error('Could not stop apcupsd after the failed start', stopError);
-                    throw new Error('Recovery incomplete: could not stop apcupsd to restore settings', {
-                        cause: error,
-                    });
                 }
             }
-            let restored = true;
             for (const { path, previous } of applied.reverse()) {
                 try {
                     if (previous === null) {
@@ -271,22 +276,24 @@ export class UPSService {
                         await this.writeFileAtomically(path, previous);
                     }
                 } catch (restoreError) {
-                    restored = false;
+                    recoveryComplete = false;
                     this.logger.error(`Failed to restore UPS file ${path}`, restoreError);
                 }
             }
-            if (restored && wasRunning) {
+            if (recoveryComplete && wasRunning) {
                 try {
-                    if (!(await this.isUPSServiceRunning())) await this.startUPSService();
+                    if (stopConfirmed || !(await this.isUPSServiceRunning())) {
+                        await this.startUPSService();
+                    }
                 } catch (startError) {
-                    restored = false;
+                    recoveryComplete = false;
                     this.logger.error(
                         'Failed to restart apcupsd after restoring configuration',
                         startError
                     );
                 }
             }
-            if (!restored) {
+            if (!recoveryComplete) {
                 throw new Error('Recovery incomplete: could not restore the previous UPS state', {
                     cause: error,
                 });
@@ -387,7 +394,7 @@ export class UPSService {
                 const [, name, raw = ''] = match;
                 const native = pattern === DAEMON_DIRECTIVE;
                 const key = native ? name.toUpperCase() : name;
-                const value = raw.trim();
+                const value = (native ? raw.replace(DAEMON_COMMENT, '') : raw).trim();
                 const unquoted =
                     value.startsWith('"') && value.endsWith('"')
                         ? value.slice(1, -1).replace(/\\(["$\\])/g, '$1')
@@ -443,15 +450,22 @@ export class UPSService {
     ): string {
         const lines: string[] = [];
         const replaced = new Set<string>();
+        const native = pattern === DAEMON_DIRECTIVE;
         for (const line of contents.replace(/\r?\n$/, '').split(/\r?\n/)) {
-            const name = pattern.exec(line)?.[1];
-            const key = pattern === DAEMON_DIRECTIVE ? name?.toUpperCase() : name;
+            const match = pattern.exec(line);
+            const name = match?.[1];
+            const key = native ? name?.toUpperCase() : name;
             if (!key || !updates.has(key)) {
                 if (line || contents) lines.push(line);
                 continue;
             }
             const value = updates.get(key);
-            if (value && !replaced.has(key)) lines.push(value);
+            const comment = native ? DAEMON_COMMENT.exec(match?.[2] ?? '')?.[0].trimStart() : undefined;
+            if (value && !replaced.has(key)) {
+                lines.push(comment ? `${value.trimEnd()} ${comment}` : value);
+            } else if (comment) {
+                lines.push(comment);
+            }
             replaced.add(key);
         }
         for (const [key, value] of updates) {

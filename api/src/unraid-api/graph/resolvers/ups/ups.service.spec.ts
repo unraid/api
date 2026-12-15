@@ -340,6 +340,11 @@ describe('UPSService', () => {
             await expect(service.configureUPS({ batteryLevel: 30 })).rejects.toThrow(/Write failed/);
 
             expect(await readFile(configPath, 'utf-8')).toBe(originalContent);
+            expect(
+                mockExeca.mock.calls.map(([command, args]) =>
+                    command === '/usr/bin/pgrep' ? 'probe' : Array.isArray(args) ? args[0] : command
+                )
+            ).toEqual(['probe', 'stop', 'probe', 'start', 'probe']);
             expect(running).toBe(true);
         });
 
@@ -353,20 +358,27 @@ describe('UPSService', () => {
             await expect(readFile(settingsPath)).rejects.toMatchObject({ code: 'ENOENT' });
         });
 
-        it('keeps native thresholds from the last directive and accepts inline comments', async () => {
+        it('keeps native thresholds and comments while removing duplicate directives', async () => {
             await writeFile(
                 configPath,
-                '## apcupsd.conf v1.1 ##\nTIMEOUT 5\ntimeout 20\nMinuTes 15 # reserve\n'
+                '## apcupsd.conf v1.1 ##\nTIMEOUT 5\ntimeout 20 # last timeout\nMinuTes 15 # reserve\nDEVICE /dev/ttyUSB0 # local port\n'
             );
             await writeFile(settingsPath, 'SERVICE="disable"\n');
 
-            expect(await service.getCurrentConfig()).toMatchObject({ MINUTES: 15, TIMEOUT: 20 });
+            expect(await service.getCurrentConfig()).toMatchObject({
+                MINUTES: 15,
+                TIMEOUT: 20,
+                DEVICE: '/dev/ttyUSB0',
+            });
             await service.configureUPS({ batteryLevel: 50, timeout: 30 });
 
             const contents = await readFile(configPath, 'utf-8');
             expect(contents.match(/^timeout .+$/gim)).toEqual(['TIMEOUT 30']);
-            expect(contents).toContain('MINUTES 15');
+            expect(contents).toContain('# last timeout');
+            expect(contents).toContain('MINUTES 15 # reserve');
+            expect(contents).toContain('DEVICE /dev/ttyUSB0 # local port');
             expect(await readFile(settingsPath, 'utf-8')).toContain('MINUTES="15"');
+            expect(await readFile(settingsPath, 'utf-8')).toContain('DEVICE="/dev/ttyUSB0"');
         });
 
         it('restarts an originally running daemon if stop verification fails after stopping it', async () => {
@@ -402,16 +414,43 @@ describe('UPSService', () => {
                 await expect(service.configureUPS({ service: UPSServiceState.ENABLE })).rejects.toThrow(
                     /Start verification/
                 );
-                expect(mockExeca).toHaveBeenCalledWith(
-                    '/etc/rc.d/rc.apcupsd',
-                    ['stop'],
-                    expect.anything()
+                expect(
+                    mockExeca.mock.calls
+                        .filter(([command]) => command === '/etc/rc.d/rc.apcupsd')
+                        .map(([, args]) => args)
+                ).toEqual(
+                    wasRunning ? [['stop'], ['start'], ['stop'], ['start']] : [['start'], ['stop']]
                 );
                 expect(await readFile(configPath, 'utf-8')).toBe(original);
                 await expect(readFile(settingsPath)).rejects.toMatchObject({ code: 'ENOENT' });
                 expect(running).toBe(wasRunning);
             }
         );
+
+        it('restores both saved files without restarting if cleanup cannot confirm the stop', async () => {
+            running = true;
+            const nativeBefore = await readFile(configPath, 'utf-8');
+            const settingsBefore = 'SERVICE="enable"\nBATTERYLEVEL="20"\n';
+            await writeFile(settingsPath, settingsBefore);
+            const probe = service['isUPSServiceRunning'].bind(service);
+            let probes = 0;
+            service['isUPSServiceRunning'] = async () => {
+                if (++probes >= 3) throw new Error('Daemon state unknown');
+                return probe();
+            };
+
+            await expect(service.configureUPS({ batteryLevel: 40 })).rejects.toThrow(
+                /Recovery incomplete/
+            );
+
+            expect(await readFile(configPath, 'utf-8')).toBe(nativeBefore);
+            expect(await readFile(settingsPath, 'utf-8')).toBe(settingsBefore);
+            expect(
+                mockExeca.mock.calls
+                    .filter(([command]) => command === '/etc/rc.d/rc.apcupsd')
+                    .map(([, args]) => args)
+            ).toEqual([['stop'], ['start'], ['stop']]);
+        });
 
         it('waits for the paired settings write before reading the configuration', async () => {
             const reachedSettings = Promise.withResolvers<void>();
