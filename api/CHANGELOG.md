@@ -1,5 +1,13 @@
 # Changelog
 
+## [4.37.16](https://github.com/unraid/api/compare/v4.37.15...v4.37.16) (2026-12-17)
+
+
+### Bug Fixes
+
+* **api:** keep the Connect GraphQL peer in release builds ([#2169](https://github.com/unraid/api/issues/2169)) ([820ebb4](https://github.com/unraid/api/commit/820ebb4506e89af0f8da7912487a821b0432bf8b))
+* **ups:** retry status after restarting apcupsd ([#2171](https://github.com/unraid/api/issues/2171)) ([b89fd4e](https://github.com/unraid/api/commit/b89fd4e0f8665040870027bf87db2e61e6fdde82))
+
 ## [4.37.15](https://github.com/unraid/api/compare/v4.37.14...v4.37.15) (2026-12-15)
 
 
