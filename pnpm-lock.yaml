@@ -120,6 +120,9 @@ importers:
       '@graphql-tools/utils':
         specifier: 12.0.1
         version: 12.0.1(graphql@16.11.0)
+      '@graphql-typed-document-node/core':
+        specifier: 3.2.0
+        version: 3.2.0(graphql@16.11.0)
       '@jsonforms/core':
         specifier: 3.6.0
         version: 3.6.0
@@ -409,9 +412,6 @@ importers:
       '@graphql-codegen/typescript-resolvers':
         specifier: 5.0.0
         version: 5.0.0(graphql-sock@1.0.1(graphql@16.11.0))(graphql@16.11.0)
-      '@graphql-typed-document-node/core':
-        specifier: 3.2.0
-        version: 3.2.0(graphql@16.11.0)
       '@ianvs/prettier-plugin-sort-imports':
         specifier: 4.6.3
         version: 4.6.3(@vue/compiler-sfc@3.5.42)(prettier@3.6.2)
