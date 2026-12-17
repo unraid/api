@@ -106,15 +106,14 @@ export class UPSResolver {
         resource: Resource.CONFIG,
     })
     async configureUps(@Args('config') config: UPSConfigInput): Promise<boolean> {
-        await this.upsService.configureUPS(config);
+        const updatedData = await this.upsService.configureUPS(config);
         try {
-            const updatedData = await this.upsService.getUPSData();
             if (updatedData) {
                 const newDevice = this.createUPSDevice(updatedData, updatedData.MODEL || 'ups1');
                 await this.pubSub.publish('upsUpdates', { upsUpdates: newDevice });
             }
         } catch (error) {
-            this.logger.debug('UPS configuration saved; current device data is unavailable', error);
+            this.logger.debug('Could not publish the UPS update after saving settings', error);
         }
         return true;
     }

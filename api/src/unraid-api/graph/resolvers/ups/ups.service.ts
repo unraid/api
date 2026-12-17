@@ -7,6 +7,7 @@ import { dirname } from 'node:path';
 import { execa } from 'execa';
 import { z } from 'zod';
 
+import { sleep } from '@app/core/utils/misc/sleep.js';
 import { UPSCableType, UPSConfigInput } from '@app/unraid-api/graph/resolvers/ups/ups.inputs.js';
 
 const UPSSchema = z.object({
@@ -47,6 +48,8 @@ const DAEMON_COMMENT = /[ \t]*#.*$/;
 const SAVED_SETTING = /^[ \t]*([A-Z_]+)=(.*)$/;
 const NUMBER_SETTINGS = ['OVERRIDE_UPS_CAPACITY', 'BATTERYLEVEL', 'MINUTES', 'TIMEOUT'];
 const WEBGUI_ONLY_SETTINGS = ['SERVICE', 'KILLUPS', 'CUSTOMUPSCABLE', 'OVERRIDE_UPS_CAPACITY'];
+const UPS_STARTUP_STATUS_TIMEOUT_MS = 3000;
+const UPS_STATUS_RETRY_INTERVAL_MS = 250;
 
 type ConfigFileUpdate = { path: string; previous: string | null; contents: string };
 
@@ -66,11 +69,11 @@ export class UPSService {
     private rc6Path = '/etc/rc.d/rc.6'; // Made non-readonly for testing
     private configurationQueue: Promise<void> = Promise.resolve();
 
-    async getUPSData(): Promise<UPSData | null> {
+    async getUPSData(timeout = 10000): Promise<UPSData | null> {
         try {
             const { exitCode, stdout } = await execa('/sbin/apcaccess', [], {
                 reject: false,
-                timeout: 10000,
+                timeout,
             });
             if (exitCode !== 0) return null;
             const result = UPSSchema.safeParse(this.parseUPSData(stdout));
@@ -81,8 +84,26 @@ export class UPSService {
         }
     }
 
-    configureUPS(config: UPSConfigInput): Promise<void> {
-        return this.queueConfiguration(() => this.applyConfiguration(config));
+    configureUPS(config: UPSConfigInput): Promise<UPSData | null> {
+        return this.queueConfiguration(async () => {
+            const started = await this.applyConfiguration(config);
+            return started ? this.waitForUPSStatus() : null;
+        });
+    }
+
+    private async waitForUPSStatus(): Promise<UPSData | null> {
+        const deadline = performance.now() + UPS_STARTUP_STATUS_TIMEOUT_MS;
+        let remaining = UPS_STARTUP_STATUS_TIMEOUT_MS;
+        while (remaining > 0) {
+            const data = await this.getUPSData(Math.ceil(remaining));
+            if (data) return data;
+
+            const delay = Math.min(UPS_STATUS_RETRY_INTERVAL_MS, deadline - performance.now());
+            if (delay <= 0) break;
+            await sleep(delay);
+            remaining = deadline - performance.now();
+        }
+        return null;
     }
 
     private queueConfiguration<T>(callback: () => Promise<T>): Promise<T> {
@@ -94,7 +115,7 @@ export class UPSService {
         return operation;
     }
 
-    private async applyConfiguration(config: UPSConfigInput): Promise<void> {
+    private async applyConfiguration(config: UPSConfigInput): Promise<boolean> {
         try {
             const [nativeContents, savedContents, rc6Contents] = await Promise.all([
                 this.readFileIfExists(this.configPath),
@@ -166,7 +187,9 @@ export class UPSService {
             }
 
             const wasRunning = await this.isUPSServiceRunning();
-            await this.writeConfiguration(updates, wasRunning, service === 'enable');
+            const shouldStart = service === 'enable';
+            await this.writeConfiguration(updates, wasRunning, shouldStart);
+            return shouldStart;
         } catch (error) {
             this.logger.error('Error configuring UPS:', error);
             throw new Error(
