@@ -3,6 +3,8 @@ import { mkdtemp, readFile, rm, unlink, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
 
+import type { Mock } from 'vitest';
+import { PubSub } from 'graphql-subscriptions';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -12,6 +14,7 @@ import {
     UPSServiceState,
     UPSType,
 } from '@app/unraid-api/graph/resolvers/ups/ups.inputs.js';
+import { UPSResolver } from '@app/unraid-api/graph/resolvers/ups/ups.resolver.js';
 import { UPSService } from '@app/unraid-api/graph/resolvers/ups/ups.service.js';
 
 // Mock dependencies
@@ -27,6 +30,7 @@ describe('UPSService', () => {
     let settingsPath: string;
     let running: boolean;
     let startSucceeds: boolean;
+    let readTelemetry: Mock<() => string>;
 
     const mockCurrentConfig = {
         SERVICE: 'disable',
@@ -68,6 +72,7 @@ describe('UPSService', () => {
         settingsPath = join(tempDir, 'dynamix.apcupsd.cfg');
         running = false;
         startSucceeds = true;
+        readTelemetry = vi.fn(() => 'MODEL : Real UPS\nSTATUS : ONLINE\n');
 
         const module: TestingModule = await Test.createTestingModule({
             providers: [UPSService],
@@ -87,7 +92,8 @@ describe('UPSService', () => {
                 running = Array.isArray(args) && args[0] === 'start' && startSucceeds;
             }
             const exitCode = file === '/usr/bin/pgrep' && !running ? 1 : 0;
-            return Promise.resolve({ stdout: '', stderr: '', exitCode }) as ReturnType<typeof mockExeca>;
+            const stdout = file === '/sbin/apcaccess' ? readTelemetry() : '';
+            return Promise.resolve({ stdout, stderr: '', exitCode }) as ReturnType<typeof mockExeca>;
         });
 
         // Create initial config file
@@ -100,6 +106,46 @@ describe('UPSService', () => {
     });
 
     describe('configureUPS', () => {
+        it('publishes an update when the UPS status becomes available after restart', async () => {
+            running = true;
+            await writeFile(settingsPath, 'SERVICE="enable"\n');
+            readTelemetry.mockReturnValueOnce('MODEL : Real UPS\n');
+            const pubSub = new PubSub();
+            const publish = vi.spyOn(pubSub, 'publish');
+            const resolver = new UPSResolver(service, pubSub);
+
+            await expect(resolver.configureUps({ batteryLevel: 25 })).resolves.toBe(true);
+
+            expect(publish).toHaveBeenCalledExactlyOnceWith('upsUpdates', {
+                upsUpdates: expect.objectContaining({ model: 'Real UPS', status: 'ONLINE' }),
+            });
+        });
+
+        it('keeps the save when the UPS status stays unavailable through the retry window', async () => {
+            const firstRead = Promise.withResolvers<void>();
+            readTelemetry.mockImplementation(() => {
+                firstRead.resolve();
+                return 'MODEL : Real UPS\n';
+            });
+            const pubSub = new PubSub();
+            const publish = vi.spyOn(pubSub, 'publish');
+            const resolver = new UPSResolver(service, pubSub);
+
+            vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+            try {
+                const save = resolver.configureUps({ service: UPSServiceState.ENABLE });
+                await Promise.race([firstRead.promise, save]);
+                await vi.advanceTimersByTimeAsync(3000);
+
+                await expect(save).resolves.toBe(true);
+                expect(await readFile(settingsPath, 'utf-8')).toContain('SERVICE="enable"');
+                expect(readTelemetry.mock.calls.length).toBeGreaterThan(1);
+                expect(publish).not.toHaveBeenCalled();
+            } finally {
+                vi.useRealTimers();
+            }
+        });
+
         it('should merge partial config with existing values', async () => {
             const partialConfig: UPSConfigInput = {
                 batteryLevel: 25,
@@ -107,6 +153,7 @@ describe('UPSService', () => {
             };
 
             await service.configureUPS(partialConfig);
+            expect(readTelemetry).not.toHaveBeenCalled();
 
             // Read the written config file
             const writtenConfig = await readFile(configPath, 'utf-8');

@@ -37,7 +37,7 @@ describe('UPSResolver', () => {
                     provide: UPSService,
                     useValue: {
                         getUPSData: vi.fn().mockResolvedValue(mockUPSData),
-                        configureUPS: vi.fn().mockResolvedValue(undefined),
+                        configureUPS: vi.fn().mockResolvedValue(mockUPSData),
                         getCurrentConfig: vi.fn().mockResolvedValue({}),
                     },
                 },
@@ -84,7 +84,7 @@ describe('UPSResolver', () => {
     });
 
     it('saves settings without publishing a device when telemetry is unavailable', async () => {
-        vi.mocked(service.getUPSData).mockResolvedValue(null);
+        vi.mocked(service.configureUPS).mockResolvedValue(null);
         await expect(resolver.configureUps({})).resolves.toBe(true);
         expect(pubSub.publish).not.toHaveBeenCalled();
     });
