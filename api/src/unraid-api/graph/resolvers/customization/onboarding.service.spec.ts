@@ -1143,6 +1143,42 @@ describe('OnboardingService', () => {
             expect(partnerInfo?.branding?.hasPartnerLogo).toBe(true);
         });
 
+        it.each(['partnerInfo', 'activationCode'] as const)(
+            'ignores local logo paths supplied by a %s override',
+            async (source) => {
+                const logoPath = '/fixtures/logo.svg';
+                const fixture = plainToInstance(ActivationCode, {
+                    branding: { partnerLogoLightUrl: logoPath },
+                });
+                onboardingOverridesMock.getState.mockReturnValue({ [source]: fixture });
+                vi.mocked(fileExists).mockResolvedValue(true);
+                vi.mocked(fs.readFile).mockResolvedValue(Buffer.from('<svg id="fixture"></svg>'));
+
+                const partner = await service.getPublicPartnerInfo();
+                expect(partner?.branding?.hasPartnerLogo).toBe(false);
+                if (source === 'activationCode') {
+                    const activation = await service.getActivationDataForPublic();
+                    expect(activation?.branding?.hasPartnerLogo).toBe(false);
+                }
+                expect(fileExists).not.toHaveBeenCalledWith(logoPath);
+                expect(fs.readFile).not.toHaveBeenCalledWith(logoPath);
+            }
+        );
+
+        it('preserves web logos supplied by an activation override', async () => {
+            const url = 'https://example.com/logo.png';
+            onboardingOverridesMock.getState.mockReturnValue({
+                activationCode: plainToInstance(ActivationCode, {
+                    branding: { partnerLogoLightUrl: url },
+                }),
+            });
+
+            const activation = await service.getActivationDataForPublic();
+
+            expect(activation?.branding?.partnerLogoLightUrl).toBe(url);
+            expect(activation?.branding?.partnerLogoDarkUrl).toBe(url);
+        });
+
         it('falls back to the light partner logo for dark themes when dark source is missing', async () => {
             const localLightLogoPath = path.join(activationDir, 'partner-assets/light-only-logo.svg');
             (service as any).activationJsonPath = activationJsonPath;
