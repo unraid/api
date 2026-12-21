@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import unraidLogo from '~/assets/partners/simple-icons-unraid.svg?raw';
+
 import { computed, nextTick, onMounted, ref } from 'vue';
 import { storeToRefs } from 'pinia';
 import { useApolloClient } from '@vue/apollo-composable';
@@ -143,8 +145,7 @@ const genericBrandingConfig: BrandingConfigPayload = {
   bannerImage: './assets/banner.png',
   caseModel: 'mid-tower',
   caseModelImage: './assets/case-model.png',
-  partnerLogoLightUrl: './assets/partner-logo-light.svg',
-  partnerLogoDarkUrl: './assets/partner-logo-dark.svg',
+  partnerLogoLightUrl: `data:image/svg+xml,${encodeURIComponent(unraidLogo)}`,
   onboardingTitle: 'Welcome',
   onboardingSubtitle: "Let's get your system configured.",
   onboardingTitleFreshInstall: 'Welcome to your new server',
@@ -1115,10 +1116,10 @@ const currentRegistrationState = computed({
           derives <code class="bg-muted rounded px-1">partnerInfo</code> from it!
         </p>
         <p>
-          <strong class="text-foreground">Image paths:</strong> local paths such as
-          <code class="bg-muted rounded px-1">./assets/partner-logo-light.svg</code> are resolved
-          relative to the activate folder where the
-          <code class="bg-muted rounded px-1">.activationcode</code> file lives.
+          <strong class="text-foreground">Preview logos:</strong> Use an HTTP(S) URL or an inline image.
+          Local logo paths are supported in the
+          <code class="bg-muted rounded px-1">.activationcode</code>
+          file on the server.
         </p>
       </div>
     </div>

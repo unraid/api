@@ -105,7 +105,7 @@ export class OnboardingService implements OnModuleInit {
                 return;
             }
 
-            this.activationData = await this.getActivationData(); // This now uses this.activationDir
+            this.activationData = await this.getDiskActivationData();
             await this.applyActivationCustomizations(); // This uses this.activationData and paths
         } catch (error: unknown) {
             // Catch errors specifically from the activation setup logic post-path init
@@ -157,7 +157,8 @@ export class OnboardingService implements OnModuleInit {
             }
             return this.buildPublicPartnerInfo(
                 override.partnerInfo.partner,
-                override.partnerInfo.branding
+                override.partnerInfo.branding,
+                { allowLocalLogoFiles: false }
             );
         }
 
@@ -169,27 +170,35 @@ export class OnboardingService implements OnModuleInit {
             }
             return this.buildPublicPartnerInfo(
                 override.activationCode.partner,
-                override.activationCode.branding
+                override.activationCode.branding,
+                { allowLocalLogoFiles: false }
             );
         }
 
-        const activationData = await this.getActivationData();
+        const activationData = await this.getDiskActivationData();
         if (!activationData) {
             return null;
         }
 
-        return this.buildPublicPartnerInfo(activationData.partner, activationData.branding);
+        return this.buildPublicPartnerInfo(activationData.partner, activationData.branding, {
+            allowLocalLogoFiles: true,
+        });
     }
 
     public async getActivationDataForPublic(): Promise<ActivationCode | null> {
-        const activationData = await this.getActivationData();
+        const overriddenActivation = this.onboardingOverrides.getState()?.activationCode;
+        const activationData =
+            overriddenActivation === undefined
+                ? await this.getDiskActivationData()
+                : overriddenActivation;
         if (!activationData) {
             return null;
         }
 
         const publicPartnerInfo = await this.buildPublicPartnerInfo(
             activationData.partner,
-            activationData.branding
+            activationData.branding,
+            { allowLocalLogoFiles: overriddenActivation === undefined }
         );
 
         return plainToClass(ActivationCode, {
@@ -240,8 +249,9 @@ export class OnboardingService implements OnModuleInit {
 
     private async normalizePartnerLogoSourceForBrowser(
         source: string,
-        label: 'light' | 'dark'
-    ): Promise<string> {
+        label: 'light' | 'dark',
+        allowLocalLogoFiles: boolean
+    ): Promise<string | null> {
         const normalizedSource = source.trim();
         if (!normalizedSource) {
             throw new Error('Image source is empty.');
@@ -263,6 +273,10 @@ export class OnboardingService implements OnModuleInit {
             return this.bufferToDataUri(rawBase64Payload);
         }
 
+        if (!allowLocalLogoFiles) {
+            return null;
+        }
+
         const localSourcePath = this.resolveLocalImagePath(normalizedSource);
         if (!(await fileExists(localSourcePath))) {
             throw new Error(`Local ${label} partner logo source not found: ${localSourcePath}`);
@@ -275,7 +289,8 @@ export class OnboardingService implements OnModuleInit {
 
     private async buildPublicPartnerInfo(
         partner: PublicPartnerInfo['partner'],
-        brandingInput: PublicPartnerInfo['branding']
+        brandingInput: PublicPartnerInfo['branding'],
+        { allowLocalLogoFiles }: { allowLocalLogoFiles: boolean }
     ): Promise<PublicPartnerInfo> {
         const branding = brandingInput ? { ...brandingInput } : {};
 
@@ -283,7 +298,8 @@ export class OnboardingService implements OnModuleInit {
             try {
                 branding.partnerLogoLightUrl = await this.normalizePartnerLogoSourceForBrowser(
                     branding.partnerLogoLightUrl,
-                    'light'
+                    'light',
+                    allowLocalLogoFiles
                 );
             } catch (error: unknown) {
                 branding.partnerLogoLightUrl = null;
@@ -297,7 +313,8 @@ export class OnboardingService implements OnModuleInit {
             try {
                 branding.partnerLogoDarkUrl = await this.normalizePartnerLogoSourceForBrowser(
                     branding.partnerLogoDarkUrl,
-                    'dark'
+                    'dark',
+                    allowLocalLogoFiles
                 );
             } catch (error: unknown) {
                 branding.partnerLogoDarkUrl = null;
@@ -451,6 +468,10 @@ export class OnboardingService implements OnModuleInit {
             return override.activationCode ?? null;
         }
 
+        return this.getDiskActivationData();
+    }
+
+    private async getDiskActivationData(): Promise<ActivationCode | null> {
         // Return cached data if available
         if (this.activationData) {
             this.logger.debug('Returning cached activation data.');
