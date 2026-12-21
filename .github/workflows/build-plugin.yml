@@ -131,10 +131,14 @@ jobs:
       - name: Validate built TXZ with Slackware pkgtools
         run: |
           pkgtools_dir="$(mktemp -d)"
+          pkgtools_revision=0fdc3ff59c3b02c3868f269bfd70cfcb2271b9c6
           for script in installpkg upgradepkg removepkg; do
-            curl --fail --silent --show-error --location --max-time 60 \
-              "https://git.slackware.nl/current/plain/source/a/pkgtools/scripts/$script?id=0fdc3ff59c3b02c3868f269bfd70cfcb2271b9c6" \
-              --output "$pkgtools_dir/$script"
+            curl --fail --silent --show-error --location --max-time 20 \
+              "https://gitlab.com/slackware-brazil/slackware/-/raw/$pkgtools_revision/source/a/pkgtools/scripts/$script" \
+              --output "$pkgtools_dir/$script" ||
+              curl --fail --silent --show-error --location --max-time 60 \
+                "https://git.slackware.nl/current/plain/source/a/pkgtools/scripts/$script?id=$pkgtools_revision" \
+                --output "$pkgtools_dir/$script"
           done
           (
             cd "$pkgtools_dir"
