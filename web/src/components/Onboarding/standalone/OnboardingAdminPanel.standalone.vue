@@ -146,6 +146,7 @@ const genericBrandingConfig: BrandingConfigPayload = {
   caseModel: 'mid-tower',
   caseModelImage: './assets/case-model.png',
   partnerLogoLightUrl: `data:image/svg+xml,${encodeURIComponent(unraidLogo)}`,
+  partnerLogoDarkUrl: `data:image/svg+xml,${encodeURIComponent(unraidLogo.replace('fill="currentColor"', 'fill="white"'))}`,
   onboardingTitle: 'Welcome',
   onboardingSubtitle: "Let's get your system configured.",
   onboardingTitleFreshInstall: 'Welcome to your new server',
