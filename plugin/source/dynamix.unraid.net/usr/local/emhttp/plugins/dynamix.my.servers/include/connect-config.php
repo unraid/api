@@ -12,7 +12,7 @@ class ConnectConfig
     public static function getConfig()
     {
         try {
-            return json_decode(file_get_contents(self::CONFIG_PATH), true) ?? [];
+            return json_decode(@file_get_contents(self::CONFIG_PATH), true) ?? [];
         } catch (Throwable $e) {
             return [];
         }
