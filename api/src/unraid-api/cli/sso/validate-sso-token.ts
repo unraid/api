@@ -54,21 +54,18 @@ export async function validateSsoToken(token: string): Promise<ValidationResult>
 
         const { data, errors } = (await response.json()) as {
             data?: ValidateOidcSessionQuery;
-            errors?: { message: string }[];
+            errors?: unknown[];
         };
         if (errors?.length) {
-            return {
-                error: `GraphQL errors: ${errors.map(({ message }) => message).join(', ')}`,
-                valid: false,
-            };
+            return { error: 'OIDC validator returned a GraphQL error', valid: false };
         }
         if (data?.validateOidcSession?.valid === true) {
             return { error: null, valid: true, username: data.validateOidcSession.username || 'root' };
         }
         return { error: 'Invalid OIDC session token', valid: false };
-    } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        return { error: `Failed to validate OIDC session: ${message}`, valid: false };
+    } catch {
+        // The WebGUI writes CLI output to its logs.
+        return { error: 'Failed to validate OIDC session', valid: false };
     } finally {
         await dispatcher?.destroy();
     }

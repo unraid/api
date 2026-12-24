@@ -45,6 +45,19 @@ describe('validateSsoToken', () => {
             return;
         }
         response.setHeader('Content-Type', 'application/json');
+        if (variables.token === 'graphql-error') {
+            response.end(
+                JSON.stringify({
+                    data: { validateOidcSession: { valid: true, username: 'root' } },
+                    errors: [{ message: 'private response detail' }],
+                })
+            );
+            return;
+        }
+        if (variables.token === 'malformed-response') {
+            response.end('private response detail');
+            return;
+        }
         const valid = variables.token === 'accepted';
         response.end(JSON.stringify({ data: { validateOidcSession: { valid, username: 'root' } } }));
     });
@@ -90,5 +103,13 @@ describe('validateSsoToken', () => {
         vi.stubEnv('PORT', socketPath);
         await expect(validateSsoToken(token)).resolves.toMatchObject({ valid: false });
         expect(requests).toHaveLength(1);
+    });
+
+    it.each([
+        ['graphql-error', 'OIDC validator returned a GraphQL error'],
+        ['malformed-response', 'Failed to validate OIDC session'],
+    ])('rejects %s without returning response details', async (token, error) => {
+        vi.stubEnv('PORT', socketPath);
+        await expect(validateSsoToken(token)).resolves.toEqual({ valid: false, error });
     });
 });
