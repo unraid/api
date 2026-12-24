@@ -1,5 +1,12 @@
 # Changelog
 
+## [4.37.18](https://github.com/unraid/api/compare/v4.37.17...v4.37.18) (2026-12-24)
+
+
+### Bug Fixes
+
+* **rclone:** restrict remote configuration access ([#2181](https://github.com/unraid/api/issues/2181)) ([cf21c6f](https://github.com/unraid/api/commit/cf21c6f13a60c796af9b82e99537f11d16bdf7dc))
+
 ## [4.37.17](https://github.com/unraid/api/compare/v4.37.16...v4.37.17) (2026-12-24)
 
 
