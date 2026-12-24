@@ -2555,9 +2555,9 @@ export type RCloneMutationsDeleteRCloneRemoteArgs = {
 export type RCloneRemote = {
   __typename?: 'RCloneRemote';
   /** Complete remote configuration */
-  config: Scalars['JSON']['output'];
+  config?: Maybe<Scalars['JSON']['output']>;
   name: Scalars['String']['output'];
-  parameters: Scalars['JSON']['output'];
+  parameters?: Maybe<Scalars['JSON']['output']>;
   type: Scalars['String']['output'];
 };
 

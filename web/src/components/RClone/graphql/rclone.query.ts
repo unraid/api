@@ -20,8 +20,6 @@ export const GET_RCLONE_REMOTES = graphql(/* GraphQL */ `
       remotes {
         name
         type
-        parameters
-        config
       }
     }
   }
