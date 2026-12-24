@@ -3,6 +3,7 @@ import { Args, Parent, Query, ResolveField, Resolver } from '@nestjs/graphql';
 
 import { AuthAction, Resource } from '@unraid/shared/graphql.model.js';
 import { UsePermissions } from '@unraid/shared/use-permissions.directive.js';
+import { GraphQLJSON } from 'graphql-scalars';
 
 import { RCloneApiService } from '@app/unraid-api/graph/resolvers/rclone/rclone-api.service.js';
 import { RCloneFormService } from '@app/unraid-api/graph/resolvers/rclone/rclone-form.service.js';
@@ -11,6 +12,7 @@ import {
     RCloneBackupSettings,
     RCloneConfigFormInput,
     RCloneRemote,
+    RCloneRemoteConfig,
 } from '@app/unraid-api/graph/resolvers/rclone/rclone.model.js';
 import { RCloneService } from '@app/unraid-api/graph/resolvers/rclone/rclone.service.js';
 import { DataSlice } from '@app/unraid-api/types/json-forms.js';
@@ -64,5 +66,29 @@ export class RCloneBackupSettingsResolver {
             this.logger.error(`Error listing remotes: ${error}`);
             return [];
         }
+    }
+}
+
+@Resolver(() => RCloneRemote)
+export class RCloneRemoteResolver {
+    @ResolveField(() => GraphQLJSON, { nullable: true })
+    @UsePermissions({
+        action: AuthAction.UPDATE_ANY,
+        resource: Resource.FLASH,
+    })
+    parameters(@Parent() remote: RCloneRemote): Record<string, unknown> | undefined {
+        return remote.parameters;
+    }
+
+    @ResolveField(() => GraphQLJSON, {
+        nullable: true,
+        description: 'Complete remote configuration',
+    })
+    @UsePermissions({
+        action: AuthAction.UPDATE_ANY,
+        resource: Resource.FLASH,
+    })
+    config(@Parent() remote: RCloneRemote): RCloneRemoteConfig | undefined {
+        return remote.config;
     }
 }
