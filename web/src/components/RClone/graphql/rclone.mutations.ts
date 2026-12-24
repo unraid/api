@@ -7,7 +7,6 @@ export const CREATE_REMOTE = graphql(/* GraphQL */ `
       createRCloneRemote(input: $input) {
         name
         type
-        parameters
       }
     }
   }

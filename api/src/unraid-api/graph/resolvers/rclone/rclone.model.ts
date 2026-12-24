@@ -108,11 +108,11 @@ export class RCloneRemote {
     @Field(() => String)
     type!: string;
 
-    @Field(() => GraphQLJSON)
-    parameters!: Record<string, unknown>;
+    @Field(() => GraphQLJSON, { nullable: true })
+    parameters?: Record<string, unknown>;
 
-    @Field(() => GraphQLJSON, { description: 'Complete remote configuration' })
-    config!: RCloneRemoteConfig;
+    @Field(() => GraphQLJSON, { nullable: true, description: 'Complete remote configuration' })
+    config?: RCloneRemoteConfig;
 }
 
 @InputType()
