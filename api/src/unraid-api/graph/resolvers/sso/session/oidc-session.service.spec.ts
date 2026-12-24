@@ -1,121 +1,72 @@
-import { CACHE_MANAGER } from '@nestjs/cache-manager';
+import type { TestingModule } from '@nestjs/testing';
+import { CACHE_MANAGER, CacheModule } from '@nestjs/cache-manager';
 import { Test } from '@nestjs/testing';
 
 import type { Cache } from 'cache-manager';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import type { OidcSession } from '@app/unraid-api/graph/resolvers/sso/session/oidc-session.service.js';
 import { OidcSessionService } from '@app/unraid-api/graph/resolvers/sso/session/oidc-session.service.js';
 
 describe('OidcSessionService', () => {
+    let module: TestingModule;
     let service: OidcSessionService;
-    let cacheManager: Cache;
+    let cache: Cache;
 
     beforeEach(async () => {
-        const mockCacheManager = {
-            get: vi.fn(),
-            set: vi.fn(),
-            del: vi.fn(),
-        };
-
-        const module = await Test.createTestingModule({
-            providers: [
-                OidcSessionService,
-                {
-                    provide: CACHE_MANAGER,
-                    useValue: mockCacheManager,
-                },
-            ],
+        module = await Test.createTestingModule({
+            imports: [CacheModule.register()],
+            providers: [OidcSessionService],
         }).compile();
-
-        service = module.get<OidcSessionService>(OidcSessionService);
-        cacheManager = module.get<Cache>(CACHE_MANAGER);
+        service = module.get(OidcSessionService);
+        cache = module.get(CACHE_MANAGER);
     });
 
-    describe('one-time token validation', () => {
-        it('should validate a token successfully on first attempt', async () => {
-            // Create a session
-            const token = await service.createSession('test-provider', 'test-user-id');
+    afterEach(async () => {
+        vi.restoreAllMocks();
+        await module.close();
+    });
 
-            // Mock cache get to return the session
-            vi.mocked(cacheManager.get).mockResolvedValueOnce({
-                id: expect.any(String),
-                providerId: 'test-provider',
-                providerUserId: 'test-user-id',
-                createdAt: new Date(),
-                expiresAt: new Date(Date.now() + 5 * 60 * 1000),
-            });
+    it('consumes an issued session once', async () => {
+        const token = await service.createSession('test-provider', 'test-user');
 
-            // First validation should succeed
-            const result = await service.validateSession(token);
-            expect(result.valid).toBe(true);
-            expect(result.username).toBe('root');
-            expect(cacheManager.del).toHaveBeenCalled();
-        });
+        await expect(service.validateSession(token)).resolves.toEqual({ valid: true, username: 'root' });
+        await expect(service.validateSession(token)).resolves.toEqual({ valid: false });
+    });
 
-        it('should fail validation on second attempt with same token', async () => {
-            // Create a session
-            const token = await service.createSession('test-provider', 'test-user-id');
+    it('accepts only one validation when requests overlap', async () => {
+        const token = await service.createSession('test-provider', 'test-user');
+        const results = await Promise.all([
+            service.validateSession(token),
+            service.validateSession(token),
+        ]);
 
-            // Mock cache get for first validation
-            vi.mocked(cacheManager.get).mockResolvedValueOnce({
-                id: expect.any(String),
-                providerId: 'test-provider',
-                providerUserId: 'test-user-id',
-                createdAt: new Date(),
-                expiresAt: new Date(Date.now() + 5 * 60 * 1000),
-            });
+        expect(results.filter(({ valid }) => valid)).toHaveLength(1);
+        await expect(service.validateSession(token)).resolves.toEqual({ valid: false });
+    });
 
-            // First validation should succeed
-            const firstResult = await service.validateSession(token);
-            expect(firstResult.valid).toBe(true);
+    it('fails closed and releases the claim if cache deletion fails', async () => {
+        const token = await service.createSession('test-provider', 'test-user');
+        vi.spyOn(cache, 'del').mockRejectedValueOnce(new Error('Cache unavailable'));
 
-            // Mock cache get for second validation (session deleted)
-            vi.mocked(cacheManager.get).mockResolvedValueOnce(null);
+        await expect(service.validateSession(token)).rejects.toThrow();
+        await expect(service.validateSession(token)).resolves.toMatchObject({ valid: true });
+        await expect(service.validateSession(token)).resolves.toEqual({ valid: false });
+    });
 
-            // Second validation should fail (token already used)
-            const secondResult = await service.validateSession(token);
-            expect(secondResult.valid).toBe(false);
-            expect(secondResult.username).toBeUndefined();
-        });
+    it('rejects invalid tokens', async () => {
+        await expect(service.validateSession('invalid-token')).resolves.toEqual({ valid: false });
+    });
 
-        it('should handle invalid token format', async () => {
-            const result = await service.validateSession('invalid-token');
-            expect(result.valid).toBe(false);
-            expect(result.username).toBeUndefined();
-            expect(cacheManager.get).not.toHaveBeenCalled();
-        });
+    it('rejects an expired session that is still in the cache', async () => {
+        const storeSession = vi.spyOn(cache, 'set');
+        const token = await service.createSession('test-provider', 'test-user');
+        const [sessionId] = storeSession.mock.calls[0];
+        const session = await cache.get<OidcSession>(sessionId);
+        expect(session).toBeDefined();
+        await cache.set(sessionId, { ...session, expiresAt: new Date(0) }, 60_000);
 
-        it('should handle non-existent session ID', async () => {
-            // Create a fake token with valid format but non-existent session ID
-            const fakeToken =
-                'eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6Im9pZGMtc2Vzc2lvbiJ9.eyJzdWIiOiJvaWRjLXNlc3Npb24iLCJpc3MiOiJ1bnJhaWQtYXBpIiwiYXVkIjoibG9jYWxob3N0IiwiaWF0IjoxNzAwMDAwMDAwLCJleHAiOjk5OTk5OTk5OTksIm5vbmNlIjoicGFkZGluZy1mb3ItbGVuZ3RoIn0.OIDC-SESSION-00000000-0000-0000-0000-000000000000-xxxxxxxx';
-
-            // Mock cache get to return null (session not found)
-            vi.mocked(cacheManager.get).mockResolvedValueOnce(null);
-
-            const result = await service.validateSession(fakeToken);
-            expect(result.valid).toBe(false);
-            expect(result.username).toBeUndefined();
-        });
-
-        it('should handle expired sessions', async () => {
-            // Create a session
-            const token = await service.createSession('test-provider', 'test-user-id');
-
-            // Mock cache get to return an expired session
-            vi.mocked(cacheManager.get).mockResolvedValueOnce({
-                id: expect.any(String),
-                providerId: 'test-provider',
-                providerUserId: 'test-user-id',
-                createdAt: new Date(Date.now() - 10 * 60 * 1000),
-                expiresAt: new Date(Date.now() - 5 * 60 * 1000), // Expired 5 minutes ago
-            });
-
-            // Validation should fail due to expiration
-            const result = await service.validateSession(token);
-            expect(result.valid).toBe(false);
-            expect(result.username).toBeUndefined();
-            expect(cacheManager.del).toHaveBeenCalled();
-        });
+        await expect(service.validateSession(token)).resolves.toEqual({ valid: false });
+        await expect(cache.get(sessionId)).resolves.toBeUndefined();
     });
 });

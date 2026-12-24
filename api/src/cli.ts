@@ -1,11 +1,6 @@
 import '@app/dotenv.js';
 
-import { Logger } from '@nestjs/common';
-
-import { CommandFactory } from 'nest-commander';
-
 import { LOG_LEVEL, SUPPRESS_LOGS } from '@app/environment.js';
-import { LogService } from '@app/unraid-api/cli/log.service.js';
 
 const getUnraidApiLocation = async () => {
     const { execa } = await import('execa');
@@ -17,21 +12,39 @@ const getUnraidApiLocation = async () => {
     }
 };
 
-const getLogger = () => {
-    if (LOG_LEVEL === 'TRACE' && !SUPPRESS_LOGS) {
-        return new LogService();
-    }
-    return false;
-};
-
-const logger = getLogger();
+const shouldLog = LOG_LEVEL === 'TRACE' && !SUPPRESS_LOGS;
 try {
-    await import('json-bigint-patch');
-    const { CliModule } = await import('@app/unraid-api/cli/cli.module.js');
+    const [command, subcommand, token, ...remaining] = process.argv.slice(2);
+    // The WebGUI calls this during login. Avoid initializing CLI plugins on that path.
+    if (
+        command === 'sso' &&
+        subcommand === 'validate-token' &&
+        token &&
+        !token.startsWith('-') &&
+        remaining.length === 0
+    ) {
+        const { validateSsoToken } = await import('@app/unraid-api/cli/sso/validate-sso-token.js');
+        const result = await validateSsoToken(token);
+        console.log(JSON.stringify(result));
+        process.exitCode = result.valid ? 0 : 1;
+    } else {
+        await runCli();
+    }
+} catch (error) {
+    if (shouldLog) {
+        console.error('ERROR:', error);
+    }
+    process.exit(1);
+}
 
+async function runCli(): Promise<void> {
+    await import('json-bigint-patch');
+    const { CommandFactory } = await import('nest-commander');
+    const { CliModule } = await import('@app/unraid-api/cli/cli.module.js');
+    const { LogService } = await import('@app/unraid-api/cli/log.service.js');
     await CommandFactory.run(CliModule, {
         cliName: 'unraid-api',
-        logger: logger, // - enable this to see nest initialization issues
+        logger: shouldLog ? new LogService() : false,
         completion: {
             fig: false,
             cmd: 'completion-script',
@@ -39,9 +52,4 @@ try {
         },
     });
     process.exit(0);
-} catch (error) {
-    if (logger) {
-        logger.error('ERROR:', error);
-    }
-    process.exit(1);
 }
