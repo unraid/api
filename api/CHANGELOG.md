@@ -1,5 +1,13 @@
 # Changelog
 
+## [4.37.17](https://github.com/unraid/api/compare/v4.37.16...v4.37.17) (2026-12-24)
+
+
+### Bug Fixes
+
+* **api:** reduce WebGUI OIDC login latency ([#2180](https://github.com/unraid/api/issues/2180)) ([50e6927](https://github.com/unraid/api/commit/50e69276c4c9f704d2b4f63c8e5f2a5a597633e6))
+* **onboarding:** restrict preview logo sources ([#2173](https://github.com/unraid/api/issues/2173)) ([40c099a](https://github.com/unraid/api/commit/40c099aa52f35792f422720cc3f00e4b4f2b493f))
+
 ## [4.37.16](https://github.com/unraid/api/compare/v4.37.15...v4.37.16) (2026-12-17)
 
 
