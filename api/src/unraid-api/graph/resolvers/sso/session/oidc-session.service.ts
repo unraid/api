@@ -16,6 +16,7 @@ export interface OidcSession {
 export class OidcSessionService {
     private readonly logger = new Logger(OidcSessionService.name);
     private readonly SESSION_TTL_MS = 2 * 60 * 1000; // 2 minutes in milliseconds (cache-manager v7 expects milliseconds)
+    private readonly sessionsBeingConsumed = new Set<string>();
 
     constructor(@Inject(CACHE_MANAGER) private readonly cacheManager: Cache) {}
 
@@ -34,14 +35,6 @@ export class OidcSessionService {
         // Store in cache with TTL (in milliseconds for cache-manager v7)
         await this.cacheManager.set(sessionId, session, this.SESSION_TTL_MS);
 
-        // Verify it was stored
-        const verifyStored = await this.cacheManager.get(sessionId);
-        if (verifyStored) {
-            this.logger.debug(`Session successfully stored and verified with ID: ${sessionId}`);
-        } else {
-            this.logger.error(`CRITICAL: Session was NOT stored in cache for ID: ${sessionId}`);
-        }
-
         this.logger.log(`Created OIDC session for provider ${providerId}`);
 
         return this.createPaddedToken(sessionId);
@@ -49,32 +42,29 @@ export class OidcSessionService {
 
     async validateSession(token: string): Promise<{ valid: boolean; username?: string }> {
         const sessionId = this.extractSessionId(token);
-        if (!sessionId) {
+        if (!sessionId || this.sessionsBeingConsumed.has(sessionId)) {
             return { valid: false };
         }
 
-        this.logger.debug(`Looking for session with ID: ${sessionId}`);
-        const session = await this.cacheManager.get<OidcSession>(sessionId);
-        if (!session) {
-            this.logger.debug(`Session not found for ID: ${sessionId}`);
-            return { valid: false };
+        // The API uses an in-process cache. Claim the session before the first await.
+        this.sessionsBeingConsumed.add(sessionId);
+        try {
+            const session = await this.cacheManager.get<OidcSession>(sessionId);
+            if (!session) {
+                return { valid: false };
+            }
+
+            const removed = await this.cacheManager.del(sessionId);
+            const unexpired = Date.now() < new Date(session.expiresAt).getTime();
+            if (!removed || !unexpired) {
+                return { valid: false };
+            }
+
+            this.logger.log(`Consumed OIDC session for provider ${session.providerId}`);
+            return { valid: true, username: 'root' };
+        } finally {
+            this.sessionsBeingConsumed.delete(sessionId);
         }
-
-        const now = new Date();
-        if (now > new Date(session.expiresAt)) {
-            this.logger.debug(`Session expired`);
-            await this.cacheManager.del(sessionId);
-            return { valid: false };
-        }
-
-        // Delete the session immediately after successful validation
-        // This ensures the token can only be validated once
-        await this.cacheManager.del(sessionId);
-
-        this.logger.log(
-            `Validated and invalidated session for provider ${session.providerId} (one-time use)`
-        );
-        return { valid: true, username: 'root' };
     }
 
     private createPaddedToken(sessionId: string): string {
