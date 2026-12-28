@@ -24,6 +24,7 @@ vi.mock('@app/environment.js', async (importOriginal) => ({
 
 describe('validateSsoToken', () => {
     const session = 'test-local-session';
+    const browserBinding = 'a'.repeat(64);
     const requests: unknown[] = [];
     const server = createServer(async (request, response) => {
         request.setEncoding('utf8');
@@ -37,6 +38,7 @@ describe('validateSsoToken', () => {
             path: request.url,
             origin: request.headers.origin,
             session: request.headers['x-local-session'],
+            browserCookie: request.headers.cookie,
             operationName,
             variables,
         });
@@ -81,7 +83,7 @@ describe('validateSsoToken', () => {
 
     it('uses the existing GraphQL validator and local session on the API socket', async () => {
         vi.stubEnv('PORT', socketPath);
-        await expect(validateSsoToken('accepted')).resolves.toEqual({
+        await expect(validateSsoToken('accepted', browserBinding)).resolves.toEqual({
             error: null,
             valid: true,
             username: 'root',
@@ -92,6 +94,7 @@ describe('validateSsoToken', () => {
                 path: '/graphql',
                 origin: 'http://localhost',
                 session,
+                browserCookie: `unraid_oidc_browser=${browserBinding}`,
                 operationName: 'ValidateOidcSession',
                 variables: { token: 'accepted' },
             },

@@ -2,6 +2,12 @@ import { Cache, CACHE_MANAGER } from '@nestjs/cache-manager';
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import crypto from 'crypto';
 
+import {
+    hashOidcBrowserBinding,
+    isOidcBrowserBinding,
+    matchesOidcBrowserBinding,
+} from '@app/unraid-api/graph/resolvers/sso/session/oidc-browser-binding.js';
+
 interface StateData {
     nonce: string;
     clientState: string;
@@ -9,6 +15,7 @@ interface StateData {
     providerId: string;
     redirectUri?: string;
     codeVerifier?: string;
+    browserBindingHash: string;
 }
 
 interface ActiveState {
@@ -48,10 +55,12 @@ export class OidcStateService {
     async generateSecureState(
         providerId: string,
         clientState: string,
+        browserBinding: string,
         redirectUri?: string,
         codeVerifier?: string
     ): Promise<string> {
         if (
+            !isOidcBrowserBinding(browserBinding) ||
             typeof providerId !== 'string' ||
             !providerId ||
             providerId.length > 128 ||
@@ -98,6 +107,7 @@ export class OidcStateService {
             providerId,
             redirectUri,
             codeVerifier,
+            browserBindingHash: hashOidcBrowserBinding(browserBinding),
         };
 
         // Store in cache with TTL (in milliseconds for cache-manager v7)
@@ -135,7 +145,8 @@ export class OidcStateService {
 
     async validateSecureState(
         state: string,
-        expectedProviderId: string
+        expectedProviderId: string,
+        browserBinding?: string
     ): Promise<{
         isValid: boolean;
         clientState?: string;
@@ -262,8 +273,14 @@ export class OidcStateService {
                 };
             }
 
-            // Remove from cache to prevent reuse
-            await this.cacheManager.del(cacheKey);
+            if (!matchesOidcBrowserBinding(cachedState.browserBindingHash, browserBinding)) {
+                return { isValid: false, error: 'Invalid OIDC browser binding' };
+            }
+
+            // Remove from cache to prevent reuse.
+            if (!(await this.cacheManager.del(cacheKey))) {
+                return { isValid: false, error: 'State token not found or already used' };
+            }
             this.releaseState(nonce);
 
             this.logger.debug(`State validation successful for provider ${expectedProviderId}`);

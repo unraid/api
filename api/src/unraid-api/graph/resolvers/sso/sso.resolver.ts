@@ -1,10 +1,11 @@
 import { Logger } from '@nestjs/common';
-import { Args, Query, Resolver } from '@nestjs/graphql';
+import { Args, Context, Query, Resolver } from '@nestjs/graphql';
 
 import { AuthAction, Resource } from '@unraid/shared/graphql.model.js';
 import { PrefixedID } from '@unraid/shared/prefixed-id-scalar.js';
 import { UsePermissions } from '@unraid/shared/use-permissions.directive.js';
 
+import type { FastifyRequest } from '@app/unraid-api/types/fastify.js';
 import { Public } from '@app/unraid-api/auth/public.decorator.js';
 import { OidcConfigPersistence } from '@app/unraid-api/graph/resolvers/sso/core/oidc-config.service.js';
 import { OidcConfiguration } from '@app/unraid-api/graph/resolvers/sso/models/oidc-configuration.model.js';
@@ -14,6 +15,7 @@ import {
 } from '@app/unraid-api/graph/resolvers/sso/models/oidc-provider.model.js';
 import { OidcSessionValidation } from '@app/unraid-api/graph/resolvers/sso/models/oidc-session-validation.model.js';
 import { PublicOidcProvider } from '@app/unraid-api/graph/resolvers/sso/models/public-oidc-provider.model.js';
+import { OIDC_BROWSER_COOKIE } from '@app/unraid-api/graph/resolvers/sso/session/oidc-browser-binding.js';
 import { OidcSessionService } from '@app/unraid-api/graph/resolvers/sso/session/oidc-session.service.js';
 
 @Resolver()
@@ -115,7 +117,13 @@ export class SsoResolver {
         action: AuthAction.READ_ANY,
         resource: Resource.CONFIG,
     })
-    public async validateOidcSession(@Args('token') token: string): Promise<OidcSessionValidation> {
-        return await this.oidcSessionService.validateSession(token);
+    public async validateOidcSession(
+        @Args('token') token: string,
+        @Context('req') request?: FastifyRequest
+    ): Promise<OidcSessionValidation> {
+        return await this.oidcSessionService.validateSession(
+            token,
+            request?.cookies?.[OIDC_BROWSER_COOKIE]
+        );
     }
 }

@@ -37,6 +37,8 @@ vi.mock('openid-client', () => ({
     allowInsecureRequests: vi.fn(),
 }));
 
+const browserBinding = 'a'.repeat(64);
+
 describe('OidcService Integration', () => {
     let service: OidcService;
     let oidcConfig: any;
@@ -138,6 +140,7 @@ describe('OidcService Integration', () => {
             oidcConfig.getProvider.mockResolvedValue(provider);
 
             const params = {
+                browserBinding,
                 providerId: 'custom-provider',
                 state: 'client-state-123',
                 requestOrigin: 'https://example.com',
@@ -186,6 +189,7 @@ describe('OidcService Integration', () => {
             clientConfigService.getOrCreateConfig.mockResolvedValue(mockConfig);
 
             const params = {
+                browserBinding,
                 providerId: 'discovery-provider',
                 state: 'client-state-123',
                 requestOrigin: 'https://example.com',
@@ -219,6 +223,7 @@ describe('OidcService Integration', () => {
             oidcConfig.getProvider.mockResolvedValue(provider);
 
             const url = await service.getAuthorizationUrl({
+                browserBinding,
                 providerId: 'pkce-provider',
                 state: 'client-state-123',
                 requestOrigin: 'https://example.com',
@@ -237,6 +242,7 @@ describe('OidcService Integration', () => {
             oidcConfig.getProvider.mockResolvedValue(null);
 
             const params = {
+                browserBinding,
                 providerId: 'non-existent',
                 state: 'state',
                 requestOrigin: 'https://example.com',
@@ -299,6 +305,7 @@ describe('OidcService Integration', () => {
             );
 
             const params = {
+                browserBinding,
                 providerId: 'test-provider',
                 code: 'auth-code-123',
                 state: 'secure-state',
@@ -322,13 +329,18 @@ describe('OidcService Integration', () => {
             expect(claimsService.parseIdToken).toHaveBeenCalledWith('id.token.here');
             expect(claimsService.validateClaims).toHaveBeenCalledWith(mockClaims);
             expect(authorizationService.checkAuthorization).toHaveBeenCalledWith(provider, mockClaims);
-            expect(sessionService.createSession).toHaveBeenCalledWith('test-provider', 'user123');
+            expect(sessionService.createSession).toHaveBeenCalledWith(
+                'test-provider',
+                'user123',
+                browserBinding
+            );
         });
 
         it('should throw when provider not found', async () => {
             oidcConfig.getProvider.mockResolvedValue(null);
 
             const params = {
+                browserBinding,
                 providerId: 'non-existent',
                 code: 'code',
                 state: 'state',
@@ -389,6 +401,7 @@ describe('OidcService Integration', () => {
             );
 
             const params = {
+                browserBinding,
                 providerId: 'test-provider',
                 code: 'auth-code-123',
                 state: 'secure-state',

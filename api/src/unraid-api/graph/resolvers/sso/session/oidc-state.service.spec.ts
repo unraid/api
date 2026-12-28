@@ -5,6 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { OidcStateService } from '@app/unraid-api/graph/resolvers/sso/session/oidc-state.service.js';
 
+const browserBinding = 'a'.repeat(64);
+
 describe('OidcStateService', () => {
     let service: OidcStateService;
     let module: TestingModule;
@@ -37,7 +39,12 @@ describe('OidcStateService', () => {
             const clientState = 'client-state-123';
             const redirectUri = 'https://example.com/callback';
 
-            const state = await service.generateSecureState(providerId, clientState, redirectUri);
+            const state = await service.generateSecureState(
+                providerId,
+                clientState,
+                browserBinding,
+                redirectUri
+            );
 
             expect(state).toBeTruthy();
             expect(typeof state).toBe('string');
@@ -53,8 +60,18 @@ describe('OidcStateService', () => {
             const clientState = 'client-state-123';
             const redirectUri = 'https://example.com/callback';
 
-            const state1 = await service.generateSecureState(providerId, clientState, redirectUri);
-            const state2 = await service.generateSecureState(providerId, clientState, redirectUri);
+            const state1 = await service.generateSecureState(
+                providerId,
+                clientState,
+                browserBinding,
+                redirectUri
+            );
+            const state2 = await service.generateSecureState(
+                providerId,
+                clientState,
+                browserBinding,
+                redirectUri
+            );
 
             expect(state1).not.toBe(state2);
         });
@@ -64,17 +81,24 @@ describe('OidcStateService', () => {
             const redirectUri = 'https://example.com/callback';
             const states = await Promise.all(
                 Array.from({ length: 32 }, (_, index) =>
-                    service.generateSecureState(providerId, `client-state-${index}`, redirectUri)
+                    service.generateSecureState(
+                        providerId,
+                        `client-state-${index}`,
+                        browserBinding,
+                        redirectUri
+                    )
                 )
             );
 
             await expect(
-                service.generateSecureState(providerId, 'overflow', redirectUri)
+                service.generateSecureState(providerId, 'overflow', browserBinding, redirectUri)
             ).rejects.toThrow('Too many pending OIDC authorization requests');
 
-            expect((await service.validateSecureState(states[0], providerId)).isValid).toBe(true);
+            expect(
+                (await service.validateSecureState(states[0], providerId, browserBinding)).isValid
+            ).toBe(true);
             await expect(
-                service.generateSecureState(providerId, 'replacement', redirectUri)
+                service.generateSecureState(providerId, 'replacement', browserBinding, redirectUri)
             ).resolves.toMatch(/^test-provider:/);
         });
 
@@ -82,13 +106,18 @@ describe('OidcStateService', () => {
             const providerId = 'test-provider';
             const redirectUri = 'https://example.com/callback';
             for (let index = 0; index < 32; index++) {
-                await service.generateSecureState(providerId, `client-state-${index}`, redirectUri);
+                await service.generateSecureState(
+                    providerId,
+                    `client-state-${index}`,
+                    browserBinding,
+                    redirectUri
+                );
             }
 
             vi.advanceTimersByTime(10 * 60 * 1000 + 1);
 
             await expect(
-                service.generateSecureState(providerId, 'new-client-state', redirectUri)
+                service.generateSecureState(providerId, 'new-client-state', browserBinding, redirectUri)
             ).resolves.toMatch(/^test-provider:/);
         });
 
@@ -96,7 +125,7 @@ describe('OidcStateService', () => {
             const providerId = 'test-provider';
             const clientState = 'client-state-123';
 
-            const state = await service.generateSecureState(providerId, clientState);
+            const state = await service.generateSecureState(providerId, clientState, browserBinding);
 
             expect(state).toBeTruthy();
             expect(state.startsWith(`${providerId}:`)).toBe(true);
@@ -107,8 +136,13 @@ describe('OidcStateService', () => {
             const clientState = 'client-state-123';
             const redirectUri = 'https://example.com/callback';
 
-            const state = await service.generateSecureState(providerId, clientState, redirectUri);
-            const validation = await service.validateSecureState(state, providerId);
+            const state = await service.generateSecureState(
+                providerId,
+                clientState,
+                browserBinding,
+                redirectUri
+            );
+            const validation = await service.validateSecureState(state, providerId, browserBinding);
 
             expect(validation.isValid).toBe(true);
             expect(validation.clientState).toBe(clientState);
@@ -124,10 +158,11 @@ describe('OidcStateService', () => {
             const state = await service.generateSecureState(
                 providerId,
                 clientState,
+                browserBinding,
                 redirectUri,
                 codeVerifier
             );
-            const validation = await service.validateSecureState(state, providerId);
+            const validation = await service.validateSecureState(state, providerId, browserBinding);
 
             expect(validation.isValid).toBe(true);
             expect(validation.codeVerifier).toBe(codeVerifier);
@@ -135,12 +170,27 @@ describe('OidcStateService', () => {
     });
 
     describe('validateSecureState', () => {
+        it('requires a matching browser binding before consuming authorization state', async () => {
+            const providerId = 'test-provider';
+            const state = await service.generateSecureState(providerId, 'client-state', browserBinding);
+
+            await expect(service.validateSecureState(state, providerId)).resolves.toMatchObject({
+                isValid: false,
+            });
+            await expect(
+                service.validateSecureState(state, providerId, 'b'.repeat(64))
+            ).resolves.toMatchObject({ isValid: false });
+            await expect(
+                service.validateSecureState(state, providerId, browserBinding)
+            ).resolves.toMatchObject({ isValid: true });
+        });
+
         it('should validate a valid state token', async () => {
             const providerId = 'test-provider';
             const clientState = 'client-state-123';
 
-            const state = await service.generateSecureState(providerId, clientState);
-            const result = await service.validateSecureState(state, providerId);
+            const state = await service.generateSecureState(providerId, clientState, browserBinding);
+            const result = await service.validateSecureState(state, providerId, browserBinding);
 
             expect(result.isValid).toBe(true);
             expect(result.clientState).toBe(clientState);
@@ -152,8 +202,13 @@ describe('OidcStateService', () => {
             const clientState = 'client-state-123';
             const redirectUri = 'https://example.com/callback';
 
-            const state = await service.generateSecureState(providerId, clientState, redirectUri);
-            const result = await service.validateSecureState(state, providerId);
+            const state = await service.generateSecureState(
+                providerId,
+                clientState,
+                browserBinding,
+                redirectUri
+            );
+            const result = await service.validateSecureState(state, providerId, browserBinding);
 
             expect(result.isValid).toBe(true);
             expect(result.clientState).toBe(clientState);
@@ -165,8 +220,12 @@ describe('OidcStateService', () => {
             const providerId = 'test-provider';
             const clientState = 'client-state-123';
 
-            const state = await service.generateSecureState(providerId, clientState);
-            const result = await service.validateSecureState(state, 'different-provider');
+            const state = await service.generateSecureState(providerId, clientState, browserBinding);
+            const result = await service.validateSecureState(
+                state,
+                'different-provider',
+                browserBinding
+            );
 
             expect(result.isValid).toBe(false);
             expect(result.error).toContain('Provider ID mismatch');
@@ -176,12 +235,12 @@ describe('OidcStateService', () => {
             const providerId = 'test-provider';
             const clientState = 'client-state-123';
 
-            const state = await service.generateSecureState(providerId, clientState);
+            const state = await service.generateSecureState(providerId, clientState, browserBinding);
 
             // Advance time by 11 minutes (past the 10-minute TTL)
             vi.advanceTimersByTime(11 * 60 * 1000);
 
-            const result = await service.validateSecureState(state, providerId);
+            const result = await service.validateSecureState(state, providerId, browserBinding);
 
             expect(result.isValid).toBe(false);
             expect(result.error).toContain('expired');
@@ -191,14 +250,14 @@ describe('OidcStateService', () => {
             const providerId = 'test-provider';
             const clientState = 'client-state-123';
 
-            const state = await service.generateSecureState(providerId, clientState);
+            const state = await service.generateSecureState(providerId, clientState, browserBinding);
 
             // First validation should succeed
-            const result1 = await service.validateSecureState(state, providerId);
+            const result1 = await service.validateSecureState(state, providerId, browserBinding);
             expect(result1.isValid).toBe(true);
 
             // Second validation should fail (replay attack prevention)
-            const result2 = await service.validateSecureState(state, providerId);
+            const result2 = await service.validateSecureState(state, providerId, browserBinding);
             expect(result2.isValid).toBe(false);
             expect(result2.error).toContain('not found or already used');
         });
@@ -207,7 +266,7 @@ describe('OidcStateService', () => {
             const providerId = 'test-provider';
             const invalidState = `${providerId}:invalid-format`;
 
-            const result = await service.validateSecureState(invalidState, providerId);
+            const result = await service.validateSecureState(invalidState, providerId, browserBinding);
 
             expect(result.isValid).toBe(false);
             expect(result.error).toBeTruthy();
@@ -217,11 +276,11 @@ describe('OidcStateService', () => {
             const providerId = 'test-provider';
             const clientState = 'client-state-123';
 
-            const state = await service.generateSecureState(providerId, clientState);
+            const state = await service.generateSecureState(providerId, clientState, browserBinding);
             // Tamper with the signature
             const tamperedState = state.substring(0, state.length - 5) + 'xxxxx';
 
-            const result = await service.validateSecureState(tamperedState, providerId);
+            const result = await service.validateSecureState(tamperedState, providerId, browserBinding);
 
             expect(result.isValid).toBe(false);
             expect(result.error).toContain('signature');
@@ -233,7 +292,7 @@ describe('OidcStateService', () => {
             const providerId = 'test-provider';
             const clientState = 'client-state-123';
 
-            const state = await service.generateSecureState(providerId, clientState);
+            const state = await service.generateSecureState(providerId, clientState, browserBinding);
             const extracted = service.extractProviderFromState(state);
 
             expect(extracted).toBe(providerId);
@@ -260,7 +319,7 @@ describe('OidcStateService', () => {
             const providerId = 'test-provider';
             const clientState = 'client-state-123';
 
-            const state = await service.generateSecureState(providerId, clientState);
+            const state = await service.generateSecureState(providerId, clientState, browserBinding);
             const result = service.extractProviderFromLegacyState(state);
 
             // New format should not be recognized as legacy
@@ -274,14 +333,14 @@ describe('OidcStateService', () => {
             const providerId = 'test-provider';
             const clientState = 'client-state-123';
 
-            const state = await service.generateSecureState(providerId, clientState);
+            const state = await service.generateSecureState(providerId, clientState, browserBinding);
 
             // First validation should succeed
-            const result1 = await service.validateSecureState(state, providerId);
+            const result1 = await service.validateSecureState(state, providerId, browserBinding);
             expect(result1.isValid).toBe(true);
 
             // Second validation should fail (state was removed after first use)
-            const result2 = await service.validateSecureState(state, providerId);
+            const result2 = await service.validateSecureState(state, providerId, browserBinding);
             expect(result2.isValid).toBe(false);
             expect(result2.error).toContain('not found or already used');
         });

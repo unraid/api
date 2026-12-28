@@ -10,6 +10,7 @@ import { OidcRedirectUriService } from '@app/unraid-api/graph/resolvers/sso/clie
 import { OidcConfigPersistence } from '@app/unraid-api/graph/resolvers/sso/core/oidc-config.service.js';
 import { OidcValidationService } from '@app/unraid-api/graph/resolvers/sso/core/oidc-validation.service.js';
 import { OidcProvider } from '@app/unraid-api/graph/resolvers/sso/models/oidc-provider.model.js';
+import { isOidcBrowserBinding } from '@app/unraid-api/graph/resolvers/sso/session/oidc-browser-binding.js';
 import { OidcSessionService } from '@app/unraid-api/graph/resolvers/sso/session/oidc-session.service.js';
 import { OidcStateExtractor } from '@app/unraid-api/graph/resolvers/sso/session/oidc-state-extractor.util.js';
 import { OidcStateService } from '@app/unraid-api/graph/resolvers/sso/session/oidc-state.service.js';
@@ -19,6 +20,7 @@ import { ErrorExtractor } from '@app/unraid-api/utils/error-extractor.util.js';
 export interface GetAuthorizationUrlParams {
     providerId: string;
     state: string;
+    browserBinding: string;
     requestOrigin: string;
     requestOriginInfo: RequestOriginInfo;
 }
@@ -27,6 +29,7 @@ export interface HandleCallbackParams {
     providerId: string;
     code: string;
     state: string;
+    browserBinding?: string;
     requestOrigin: string;
     fullCallbackUrl: string;
     requestHeaders: Record<string, string | string[] | undefined>;
@@ -49,7 +52,7 @@ export class OidcService {
     ) {}
 
     async getAuthorizationUrl(params: GetAuthorizationUrlParams): Promise<string> {
-        const { providerId, state, requestOrigin, requestOriginInfo } = params;
+        const { providerId, state, browserBinding, requestOrigin, requestOriginInfo } = params;
 
         const provider = await this.oidcConfig.getProvider(providerId);
         if (!provider) {
@@ -74,9 +77,13 @@ export class OidcService {
 
         // Generate secure state with cryptographic signature, including the
         // exact redirect URI and the transient PKCE verifier.
-        const secureState = codeVerifier
-            ? await this.stateService.generateSecureState(providerId, state, redirectUri, codeVerifier)
-            : await this.stateService.generateSecureState(providerId, state, redirectUri);
+        const secureState = await this.stateService.generateSecureState(
+            providerId,
+            state,
+            browserBinding,
+            redirectUri,
+            codeVerifier
+        );
 
         // Build authorization URL
         if (provider.authorizationEndpoint) {
@@ -150,7 +157,10 @@ export class OidcService {
     }
 
     async handleCallback(params: HandleCallbackParams): Promise<string> {
-        const { providerId, code, state, fullCallbackUrl } = params;
+        const { providerId, code, state, fullCallbackUrl, browserBinding } = params;
+        if (!isOidcBrowserBinding(browserBinding)) {
+            throw new UnauthorizedException('Missing OIDC browser binding');
+        }
 
         const provider = await this.oidcConfig.getProvider(providerId);
         if (!provider) {
@@ -158,7 +168,11 @@ export class OidcService {
         }
 
         // Extract and validate state, including the stored redirect URI
-        const stateInfo = await OidcStateExtractor.extractAndValidateState(state, this.stateService);
+        const stateInfo = await OidcStateExtractor.extractAndValidateState(
+            state,
+            this.stateService,
+            browserBinding
+        );
         if (!stateInfo.redirectUri) {
             throw new UnauthorizedException('Missing redirect URI in state');
         }
@@ -242,7 +256,11 @@ export class OidcService {
             await this.authorizationService.checkAuthorization(provider, claims!);
 
             // Create session and return padded token
-            const paddedToken = await this.sessionService.createSession(providerId, userSub);
+            const paddedToken = await this.sessionService.createSession(
+                providerId,
+                userSub,
+                browserBinding
+            );
 
             this.logger.log(`Successfully authenticated user ${userSub} via provider ${providerId}`);
 

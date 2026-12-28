@@ -5,6 +5,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { OidcStateService } from '@app/unraid-api/graph/resolvers/sso/session/oidc-state.service.js';
 
+const browserBinding = 'a'.repeat(64);
+
 describe('OidcStateService', () => {
     let service: OidcStateService;
 
@@ -24,7 +26,12 @@ describe('OidcStateService', () => {
             const redirectUri = 'http://devgen-dev1.local/graphql/api/auth/oidc/callback';
 
             // Generate state
-            const state = await service.generateSecureState(providerId, clientState, redirectUri);
+            const state = await service.generateSecureState(
+                providerId,
+                clientState,
+                browserBinding,
+                redirectUri
+            );
 
             // Verify state format: providerId:nonce.timestamp.signature
             expect(state).toMatch(/^unraid\.net:[a-f0-9]+\.\d+\.[a-f0-9]+$/);
@@ -48,7 +55,7 @@ describe('OidcStateService', () => {
             expect(signature).toMatch(/^[a-f0-9]{64}$/);
 
             // Validate the state
-            const validation = await service.validateSecureState(state, providerId);
+            const validation = await service.validateSecureState(state, providerId, browserBinding);
 
             expect(validation.isValid).toBe(true);
             expect(validation.clientState).toBe(clientState);
@@ -60,7 +67,12 @@ describe('OidcStateService', () => {
             const clientState = 'test-state';
             const redirectUri = 'http://localhost:3000/callback';
 
-            const state = await service.generateSecureState(providerId, clientState, redirectUri);
+            const state = await service.generateSecureState(
+                providerId,
+                clientState,
+                browserBinding,
+                redirectUri
+            );
 
             // Tamper with the signature
             const [provider, signedState] = state.split(':');
@@ -68,7 +80,11 @@ describe('OidcStateService', () => {
             const tamperedSignature = 'a'.repeat(64); // Invalid signature
             const tamperedState = `${provider}:${nonce}.${timestamp}.${tamperedSignature}`;
 
-            const validation = await service.validateSecureState(tamperedState, providerId);
+            const validation = await service.validateSecureState(
+                tamperedState,
+                providerId,
+                browserBinding
+            );
 
             expect(validation.isValid).toBe(false);
             expect(validation.error).toContain('Invalid state signature');
@@ -79,7 +95,7 @@ describe('OidcStateService', () => {
             // Create a fake state that looks valid but has unknown nonce
             const fakeState = `unraid.net:fakenonce123.${Date.now()}.fakesignature456`;
 
-            const validation = await service.validateSecureState(fakeState, providerId);
+            const validation = await service.validateSecureState(fakeState, providerId, browserBinding);
 
             expect(validation.isValid).toBe(false);
             expect(validation.error).toContain('Invalid state signature');
@@ -91,12 +107,21 @@ describe('OidcStateService', () => {
             const redirectUri = 'http://localhost:3000/callback';
 
             // Generate and validate state once
-            const state = await service.generateSecureState(providerId, clientState, redirectUri);
-            const firstValidation = await service.validateSecureState(state, providerId);
+            const state = await service.generateSecureState(
+                providerId,
+                clientState,
+                browserBinding,
+                redirectUri
+            );
+            const firstValidation = await service.validateSecureState(state, providerId, browserBinding);
             expect(firstValidation.isValid).toBe(true);
 
             // Try to validate the same state again (replay attack)
-            const secondValidation = await service.validateSecureState(state, providerId);
+            const secondValidation = await service.validateSecureState(
+                state,
+                providerId,
+                browserBinding
+            );
             expect(secondValidation.isValid).toBe(false);
             expect(secondValidation.error).toContain('State token not found or already used');
         });
@@ -106,8 +131,8 @@ describe('OidcStateService', () => {
             const clientState = 'test-state';
             // No redirect URI provided
 
-            const state = await service.generateSecureState(providerId, clientState);
-            const validation = await service.validateSecureState(state, providerId);
+            const state = await service.generateSecureState(providerId, clientState, browserBinding);
+            const validation = await service.validateSecureState(state, providerId, browserBinding);
 
             expect(validation.isValid).toBe(true);
             expect(validation.clientState).toBe(clientState);
@@ -119,8 +144,8 @@ describe('OidcStateService', () => {
             const wrongProviderId = 'provider-b';
             const clientState = 'test-state';
 
-            const state = await service.generateSecureState(providerId, clientState);
-            const validation = await service.validateSecureState(state, wrongProviderId);
+            const state = await service.generateSecureState(providerId, clientState, browserBinding);
+            const validation = await service.validateSecureState(state, wrongProviderId, browserBinding);
 
             expect(validation.isValid).toBe(false);
             expect(validation.error).toContain('Provider ID mismatch');
@@ -128,7 +153,12 @@ describe('OidcStateService', () => {
 
         it('should extract provider from state correctly', async () => {
             const providerId = 'unraid.net';
-            const state = await service.generateSecureState(providerId, 'test', 'http://example.com');
+            const state = await service.generateSecureState(
+                providerId,
+                'test',
+                browserBinding,
+                'http://example.com'
+            );
 
             const extracted = service.extractProviderFromState(state);
             expect(extracted).toBe(providerId);
@@ -139,7 +169,7 @@ describe('OidcStateService', () => {
             const clientState = 'test-state';
 
             // Generate state
-            const state = await service.generateSecureState(providerId, clientState);
+            const state = await service.generateSecureState(providerId, clientState, browserBinding);
 
             // Mock timestamp to simulate expired state
             const parts = state.split(':')[1].split('.');
@@ -147,7 +177,7 @@ describe('OidcStateService', () => {
             const expiredTimestamp = Date.now() - 700000; // 11+ minutes ago
             const fakeState = `${providerId}:${nonce}.${expiredTimestamp}.fakesignature`;
 
-            const validation = await service.validateSecureState(fakeState, providerId);
+            const validation = await service.validateSecureState(fakeState, providerId, browserBinding);
             expect(validation.isValid).toBe(false);
             expect(validation.error).toContain('Invalid state signature'); // Will fail on signature first
         });
@@ -160,13 +190,18 @@ describe('OidcStateService', () => {
             const redirectUri = 'http://devgen-dev1.local/graphql/api/auth/oidc/callback';
 
             // This simulates the authorize flow
-            const stateToken = await service.generateSecureState(providerId, clientState, redirectUri);
+            const stateToken = await service.generateSecureState(
+                providerId,
+                clientState,
+                browserBinding,
+                redirectUri
+            );
 
             // Log the generated state for debugging
             console.log('Generated state token:', stateToken);
 
             // This simulates the callback flow
-            const validation = await service.validateSecureState(stateToken, providerId);
+            const validation = await service.validateSecureState(stateToken, providerId, browserBinding);
 
             expect(validation.isValid).toBe(true);
             expect(validation.redirectUri).toBe(redirectUri);
@@ -185,8 +220,13 @@ describe('OidcStateService', () => {
             ];
 
             for (const redirectUri of origins) {
-                const state = await service.generateSecureState(providerId, clientState, redirectUri);
-                const validation = await service.validateSecureState(state, providerId);
+                const state = await service.generateSecureState(
+                    providerId,
+                    clientState,
+                    browserBinding,
+                    redirectUri
+                );
+                const validation = await service.validateSecureState(state, providerId, browserBinding);
 
                 expect(validation.isValid).toBe(true);
                 expect(validation.redirectUri).toBe(redirectUri);
@@ -199,14 +239,14 @@ describe('OidcStateService', () => {
             const providerId = 'test-provider';
             const clientState = 'test-state';
 
-            const state = await service.generateSecureState(providerId, clientState);
+            const state = await service.generateSecureState(providerId, clientState, browserBinding);
 
             // First validation should succeed
-            const validation1 = await service.validateSecureState(state, providerId);
+            const validation1 = await service.validateSecureState(state, providerId, browserBinding);
             expect(validation1.isValid).toBe(true);
 
             // State should be removed after first use (replay protection)
-            const validation2 = await service.validateSecureState(state, providerId);
+            const validation2 = await service.validateSecureState(state, providerId, browserBinding);
             expect(validation2.isValid).toBe(false);
         });
 
@@ -215,7 +255,12 @@ describe('OidcStateService', () => {
             const clientState = 'client-123';
             const redirectUri = 'http://example.com/callback';
 
-            const state = await service.generateSecureState(providerId, clientState, redirectUri);
+            const state = await service.generateSecureState(
+                providerId,
+                clientState,
+                browserBinding,
+                redirectUri
+            );
 
             // Extract nonce from the generated state
             const [, signedState] = state.split(':');

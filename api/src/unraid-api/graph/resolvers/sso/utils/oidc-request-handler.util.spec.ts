@@ -163,13 +163,15 @@ describe('OidcRequestHandler', () => {
                 'https://example.com/callback',
                 mockReq,
                 mockAuthService as any,
-                mockLogger
+                mockLogger,
+                'a'.repeat(64)
             );
 
             expect(authUrl).toBe('https://provider.com/auth?client_id=123');
             expect(mockAuthService.getAuthorizationUrl).toHaveBeenCalledWith({
                 providerId: 'provider123',
                 state: 'state456',
+                browserBinding: 'a'.repeat(64),
                 requestOrigin: 'https://example.com/callback',
                 requestOriginInfo: {
                     protocol: 'https',

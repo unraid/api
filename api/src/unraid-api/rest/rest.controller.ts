@@ -10,9 +10,11 @@ import {
     UseGuards,
 } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
+import { randomBytes } from 'node:crypto';
 
 import { AuthAction, Resource } from '@unraid/shared/graphql.model.js';
 import { UsePermissions } from '@unraid/shared/use-permissions.directive.js';
+import { serialize } from 'cookie';
 import escapeHtml from 'escape-html';
 
 import type { CustomizationType } from '@app/unraid-api/rest/rest.service.js';
@@ -21,6 +23,10 @@ import { FastifyThrottlerGuard } from '@app/unraid-api/auth/fastify-throttler.gu
 import { Public } from '@app/unraid-api/auth/public.decorator.js';
 import { OidcConfigPersistence } from '@app/unraid-api/graph/resolvers/sso/core/oidc-config.service.js';
 import { OidcService } from '@app/unraid-api/graph/resolvers/sso/core/oidc.service.js';
+import {
+    OIDC_BROWSER_COOKIE,
+    OIDC_BROWSER_COOKIE_MAX_AGE,
+} from '@app/unraid-api/graph/resolvers/sso/session/oidc-browser-binding.js';
 import { OidcRequestHandler } from '@app/unraid-api/graph/resolvers/sso/utils/oidc-request-handler.util.js';
 import { RestService } from '@app/unraid-api/rest/rest.service.js';
 import { validateRedirectUri } from '@app/unraid-api/utils/redirect-uri-validator.js';
@@ -77,7 +83,8 @@ export class RestController {
         @Query('state') state: string | string[] | undefined,
         @Query('redirect_uri') redirectUri: string | string[] | undefined,
         @Req() req: FastifyRequest,
-        @Res() res: FastifyReply
+        @Res() res: FastifyReply,
+        @Query('origin_redirect') originRedirect?: string | string[]
     ) {
         try {
             const params = OidcRequestHandler.validateAuthorizeParams(providerId, state, redirectUri);
@@ -107,14 +114,42 @@ export class RestController {
                     );
             }
 
-            // Handle authorization flow using the exact redirect_uri from query params
+            const callbackUrl = new URL(params.redirectUri);
+            const requestUrl = new URL(requestInfo.baseUrl);
+            res.header('Cache-Control', 'no-store');
+
+            // Visit the callback host once. A reverse proxy can still report its upstream host.
+            if (callbackUrl.hostname !== requestUrl.hostname && originRedirect !== '1') {
+                const authorizeUrl = new URL(
+                    `/graphql/api/auth/oidc/authorize/${encodeURIComponent(params.providerId)}`,
+                    callbackUrl.origin
+                );
+                authorizeUrl.searchParams.set('state', params.state);
+                authorizeUrl.searchParams.set('redirect_uri', params.redirectUri);
+                authorizeUrl.searchParams.set('origin_redirect', '1');
+                return res.status(302).header('Location', authorizeUrl.href).send();
+            }
+
+            const browserBinding = randomBytes(32).toString('hex');
             const authUrl = await OidcRequestHandler.handleAuthorize(
                 params.providerId,
                 params.state,
                 params.redirectUri,
                 req,
                 this.oidcService,
-                this.oidcLogger
+                this.oidcLogger,
+                browserBinding
+            );
+
+            res.header(
+                'Set-Cookie',
+                serialize(OIDC_BROWSER_COOKIE, browserBinding, {
+                    httpOnly: true,
+                    sameSite: 'lax',
+                    secure: callbackUrl.protocol === 'https:',
+                    path: '/',
+                    maxAge: OIDC_BROWSER_COOKIE_MAX_AGE,
+                })
             );
 
             // Manually set redirect headers for better proxy compatibility

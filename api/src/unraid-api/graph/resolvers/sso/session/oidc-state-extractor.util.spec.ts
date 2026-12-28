@@ -7,6 +7,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { OidcStateExtractor } from '@app/unraid-api/graph/resolvers/sso/session/oidc-state-extractor.util.js';
 import { OidcStateService } from '@app/unraid-api/graph/resolvers/sso/session/oidc-state.service.js';
 
+const browserBinding = 'a'.repeat(64);
+
 describe('OidcStateExtractor', () => {
     let stateService: OidcStateService;
 
@@ -46,10 +48,19 @@ describe('OidcStateExtractor', () => {
             const redirectUri = 'https://example.com/callback';
 
             // Generate a valid state
-            const state = await stateService.generateSecureState(providerId, clientState, redirectUri);
+            const state = await stateService.generateSecureState(
+                providerId,
+                clientState,
+                browserBinding,
+                redirectUri
+            );
 
             // Extract and validate
-            const result = await OidcStateExtractor.extractAndValidateState(state, stateService);
+            const result = await OidcStateExtractor.extractAndValidateState(
+                state,
+                stateService,
+                browserBinding
+            );
 
             expect(result.providerId).toBe(providerId);
             expect(result.originalState).toBe(state);
@@ -66,11 +77,16 @@ describe('OidcStateExtractor', () => {
             const state = await stateService.generateSecureState(
                 providerId,
                 clientState,
+                browserBinding,
                 redirectUri,
                 codeVerifier
             );
 
-            const result = await OidcStateExtractor.extractAndValidateState(state, stateService);
+            const result = await OidcStateExtractor.extractAndValidateState(
+                state,
+                stateService,
+                browserBinding
+            );
 
             expect(result.codeVerifier).toBe(codeVerifier);
         });
@@ -80,10 +96,18 @@ describe('OidcStateExtractor', () => {
             const clientState = 'client-state-123';
 
             // Generate a valid state without redirectUri
-            const state = await stateService.generateSecureState(providerId, clientState);
+            const state = await stateService.generateSecureState(
+                providerId,
+                clientState,
+                browserBinding
+            );
 
             // Extract and validate
-            const result = await OidcStateExtractor.extractAndValidateState(state, stateService);
+            const result = await OidcStateExtractor.extractAndValidateState(
+                state,
+                stateService,
+                browserBinding
+            );
 
             expect(result.providerId).toBe(providerId);
             expect(result.originalState).toBe(state);
@@ -95,7 +119,11 @@ describe('OidcStateExtractor', () => {
             const invalidState = 'invalid-format';
 
             await expect(async () => {
-                await OidcStateExtractor.extractAndValidateState(invalidState, stateService);
+                await OidcStateExtractor.extractAndValidateState(
+                    invalidState,
+                    stateService,
+                    browserBinding
+                );
             }).rejects.toThrow(UnauthorizedException);
         });
 
@@ -107,13 +135,18 @@ describe('OidcStateExtractor', () => {
             const redirectUri = 'https://example.com/callback';
 
             // Generate a valid state
-            const state = await stateService.generateSecureState(providerId, clientState, redirectUri);
+            const state = await stateService.generateSecureState(
+                providerId,
+                clientState,
+                browserBinding,
+                redirectUri
+            );
 
             // Fast forward time beyond expiration (11 minutes)
             vi.advanceTimersByTime(11 * 60 * 1000);
 
             await expect(async () => {
-                await OidcStateExtractor.extractAndValidateState(state, stateService);
+                await OidcStateExtractor.extractAndValidateState(state, stateService, browserBinding);
             }).rejects.toThrow(UnauthorizedException);
 
             vi.useRealTimers();
@@ -126,13 +159,22 @@ describe('OidcStateExtractor', () => {
             const redirectUri = 'https://example.com/callback';
 
             // Generate a valid state
-            const state = await stateService.generateSecureState(providerId, clientState, redirectUri);
+            const state = await stateService.generateSecureState(
+                providerId,
+                clientState,
+                browserBinding,
+                redirectUri
+            );
 
             // Create a fake state with wrong provider prefix
             const tamperedState = state.replace(providerId, wrongProviderId);
 
             await expect(async () => {
-                await OidcStateExtractor.extractAndValidateState(tamperedState, stateService);
+                await OidcStateExtractor.extractAndValidateState(
+                    tamperedState,
+                    stateService,
+                    browserBinding
+                );
             }).rejects.toThrow(UnauthorizedException);
         });
 
@@ -142,13 +184,22 @@ describe('OidcStateExtractor', () => {
             const redirectUri = 'https://example.com/callback';
 
             // Generate a valid state
-            const state = await stateService.generateSecureState(providerId, clientState, redirectUri);
+            const state = await stateService.generateSecureState(
+                providerId,
+                clientState,
+                browserBinding,
+                redirectUri
+            );
 
             // Tamper with the signature
             const tamperedState = state.slice(0, -5) + 'xxxxx';
 
             await expect(async () => {
-                await OidcStateExtractor.extractAndValidateState(tamperedState, stateService);
+                await OidcStateExtractor.extractAndValidateState(
+                    tamperedState,
+                    stateService,
+                    browserBinding
+                );
             }).rejects.toThrow(UnauthorizedException);
         });
 
@@ -158,15 +209,24 @@ describe('OidcStateExtractor', () => {
             const redirectUri = 'https://example.com/callback';
 
             // Generate a valid state
-            const state = await stateService.generateSecureState(providerId, clientState, redirectUri);
+            const state = await stateService.generateSecureState(
+                providerId,
+                clientState,
+                browserBinding,
+                redirectUri
+            );
 
             // First validation should succeed
-            const result1 = await OidcStateExtractor.extractAndValidateState(state, stateService);
+            const result1 = await OidcStateExtractor.extractAndValidateState(
+                state,
+                stateService,
+                browserBinding
+            );
             expect(result1.providerId).toBe(providerId);
 
             // Second validation should fail (replay attack)
             await expect(async () => {
-                await OidcStateExtractor.extractAndValidateState(state, stateService);
+                await OidcStateExtractor.extractAndValidateState(state, stateService, browserBinding);
             }).rejects.toThrow(UnauthorizedException);
         });
     });

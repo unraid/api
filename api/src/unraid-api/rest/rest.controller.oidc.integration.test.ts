@@ -200,10 +200,17 @@ describe('RestController OIDC authorize integration', () => {
             url: `/graphql/api/auth/oidc/authorize/${provider.id}?${query}`,
         });
         expect(response.statusCode).toBe(302);
+        const cookie = response.headers['set-cookie'];
+        expect(cookie).toEqual(expect.stringMatching(/^unraid_oidc_browser=[a-f0-9]{64};/));
+        expect(cookie).toContain('HttpOnly');
+        expect(cookie).toContain('SameSite=Lax');
+        expect(cookie).not.toContain('Secure');
         expect(oidcStateService.generateSecureState).toHaveBeenCalledWith(
             provider.id,
             'client-state-123',
-            'http://localhost/graphql/api/auth/oidc/callback'
+            expect.stringMatching(/^[a-f0-9]{64}$/),
+            'http://localhost/graphql/api/auth/oidc/callback',
+            undefined
         );
     });
 
@@ -242,6 +249,40 @@ describe('RestController OIDC authorize integration', () => {
         expect(callback).not.toHaveBeenCalled();
     });
 
+    it('finishes authorization through a configured proxy that reports an internal host', async () => {
+        const callbackOrigin = 'https://nas.example.test:8443';
+        const callback = `${callbackOrigin}/graphql/api/auth/oidc/callback`;
+        const path = `/graphql/api/auth/oidc/authorize/${provider.id}`;
+        const query = new URLSearchParams({ state: 'client-state-123', redirect_uri: callback });
+        oidcConfig.getConfig.mockResolvedValue({
+            providers: [provider],
+            defaultAllowedOrigins: [callbackOrigin],
+        });
+
+        const first = await app.inject({
+            method: 'GET',
+            headers: { host: 'nas.internal' },
+            url: `${path}?${query}`,
+        });
+        expect(first.statusCode).toBe(302);
+        const publicRedirect = new URL(String(first.headers.location));
+        expect(publicRedirect.origin).toBe(callbackOrigin);
+        expect(publicRedirect.pathname).toBe(path);
+        expect(first.headers['set-cookie']).toBeUndefined();
+
+        const next = await app.inject({
+            method: 'GET',
+            headers: { host: 'nas.internal' },
+            url: publicRedirect.pathname + publicRedirect.search,
+        });
+        expect(next.statusCode).toBe(302);
+        const providerRedirect = new URL(String(next.headers.location));
+        expect(providerRedirect.origin).toBe('https://provider.example.com');
+        expect(providerRedirect.searchParams.get('redirect_uri')).toBe(callback);
+        expect(next.headers['set-cookie']).toEqual(expect.stringContaining('; Secure;'));
+        expect(oidcStateService.generateSecureState).toHaveBeenCalledTimes(1);
+    });
+
     it('authorizes successfully through both redirect validation layers for proxied domains', async () => {
         const mockRequest = createMockRequest(
             undefined,
@@ -267,9 +308,12 @@ describe('RestController OIDC authorize integration', () => {
         expect(oidcStateService.generateSecureState).toHaveBeenCalledWith(
             provider.id,
             'client-state-123',
-            'https://nas.domain.com/graphql/api/auth/oidc/callback'
+            expect.stringMatching(/^[a-f0-9]{64}$/),
+            'https://nas.domain.com/graphql/api/auth/oidc/callback',
+            undefined
         );
 
+        expect(headerSpy).toHaveBeenCalledWith('Set-Cookie', expect.stringContaining('; Secure;'));
         expect(statusSpy).toHaveBeenCalledWith(302);
         expect(headerSpy).toHaveBeenCalledWith(
             'Location',

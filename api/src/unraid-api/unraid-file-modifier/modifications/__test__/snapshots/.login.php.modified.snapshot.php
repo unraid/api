@@ -1,51 +1,32 @@
 <?php
 
 
-function verifyUsernamePasswordAndSSO(string $username, string $password): bool {
-    if ($username != "root") return false;
-
-    $output = exec("/usr/bin/getent shadow $username");
-    if ($output === false) return false;
-    $credentials = explode(":", $output);
-    $valid = password_verify($password, $credentials[1]);
-    if ($valid) {
-        return true;
-    }
+function verifyBrowserBoundSSO(string $password): bool {
     // We may have an SSO token, attempt validation
-    if (strlen($password) > 500) {
+    if (strlen($password) > 500 && strlen($password) <= 2048) {
         if (!preg_match('/^[A-Za-z0-9-_]+.[A-Za-z0-9-_]+.[A-Za-z0-9-_]+$/', $password)) {
             my_logger("SSO Login Attempt Failed: Invalid token format");
             return false;
         }
-        $safePassword = escapeshellarg($password);
-
-        $output = array();
-        exec("/etc/rc.d/rc.unraid-api sso validate-token $safePassword 2>&1", $output, $code);
-        my_logger("SSO Login Attempt Code: $code");
-        my_logger("SSO Login Attempt Response: " . print_r($output, true));
-
-        if ($code !== 0) {
+        $browserBinding = $_COOKIE['unraid_oidc_browser'] ?? null;
+        if (!is_string($browserBinding) || !preg_match('/^[a-f0-9]{64}$/D', $browserBinding)) {
             return false;
         }
 
-        if (empty($output)) {
+        $process = proc_open(
+            ['/etc/rc.d/rc.unraid-api', 'sso', 'validate-token', '--stdin'],
+            [0 => ['pipe', 'r'], 1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']],
+            $pipes
+        );
+        if (!is_resource($process)) {
             return false;
         }
 
-        try {
-            // Split on first { and take everything after it
-            $jsonParts = explode('{', $output[0], 2);
-            if (count($jsonParts) < 2) {
-                my_logger("SSO Login Attempt Failed: No JSON found in response");
-                return false;
-            }
-            $response = json_decode('{' . $jsonParts[1], true);
-            if (isset($response['valid']) && $response['valid'] === true) {
-                return true;
-            }
-        } catch (Exception $e) {
-            my_logger("SSO Login Attempt Exception: " . $e->getMessage());
-            return false;
+        fwrite($pipes[0], $password . "\n" . $browserBinding);
+        fclose($pipes[0]);
+        if (proc_close($process) === 0) {
+            setcookie('unraid_oidc_browser', '', ['expires' => 1, 'path' => '/', 'httponly' => true, 'samesite' => 'Lax']);
+            return true;
         }
     }
     return false;
@@ -149,7 +130,7 @@ function verifyUsernamePassword(string $username, string $password): bool
         return false;
     }
     $credentials = explode(":", $output);
-    return password_verify($password, $credentials[1]);
+    return password_verify($password, $credentials[1]) || verifyBrowserBoundSSO($password);
 }
 // Load configs into memory
 $my_servers = @parse_ini_file('/boot/config/plugins/dynamix.my.servers/myservers.cfg', true);
@@ -181,7 +162,7 @@ if (!empty($username) && !empty($password)) {
         }
 
         // Bail if username + password combo doesn't work
-        if (!verifyUsernamePasswordAndSSO($username, $password)) {
+        if (!verifyUsernamePassword($username, $password)) {
             throw new Exception(_('Invalid username or password'));
         }
 

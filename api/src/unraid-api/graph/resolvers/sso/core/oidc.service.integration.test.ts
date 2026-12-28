@@ -20,6 +20,8 @@ import { OidcStateService } from '@app/unraid-api/graph/resolvers/sso/session/oi
 // These integration tests make real outbound network calls (discovery, SSL/DNS
 // probes), which can exceed the 5s default under slow CI networking. Give the
 // whole suite generous headroom.
+const browserBinding = 'a'.repeat(64);
+
 describe('OidcService Integration Tests - Enhanced Logging', { timeout: 20000 }, () => {
     let service: OidcService;
     let configPersistence: OidcConfigPersistence;
@@ -163,6 +165,7 @@ describe('OidcService Integration Tests - Enhanced Logging', { timeout: 20000 },
 
             try {
                 await service.handleCallback({
+                    browserBinding,
                     providerId: 'google-test',
                     code: 'test-code',
                     state: 'test-state',
@@ -248,6 +251,7 @@ describe('OidcService Integration Tests - Enhanced Logging', { timeout: 20000 },
 
             try {
                 await service.getAuthorizationUrl({
+                    browserBinding,
                     providerId: 'auth-url-test',
                     state: 'test-state',
                     requestOrigin: 'http://test.local',
@@ -281,6 +285,7 @@ describe('OidcService Integration Tests - Enhanced Logging', { timeout: 20000 },
             vi.mocked(configPersistence.getProvider).mockResolvedValue(provider);
 
             const authUrl = await service.getAuthorizationUrl({
+                browserBinding,
                 providerId: 'manual-endpoints',
                 state: 'test-state',
                 requestOrigin: 'http://test.local',
@@ -318,6 +323,7 @@ describe('OidcService Integration Tests - Enhanced Logging', { timeout: 20000 },
             // Mock a scenario where JWT validation fails
             try {
                 await service.handleCallback({
+                    browserBinding,
                     providerId: 'jwt-validation-test',
                     code: 'test-code',
                     state: 'test-state',
@@ -443,6 +449,7 @@ describe('OidcService Integration Tests - Enhanced Logging', { timeout: 20000 },
 
             try {
                 await service.handleCallback({
+                    browserBinding,
                     providerId: 'token-params-test',
                     code: 'authorization-code-12345',
                     state: 'state-with-signature',

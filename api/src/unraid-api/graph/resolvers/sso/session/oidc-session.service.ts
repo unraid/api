@@ -4,10 +4,16 @@ import { randomUUID } from 'node:crypto';
 
 import type { Cache } from 'cache-manager';
 
+import {
+    hashOidcBrowserBinding,
+    matchesOidcBrowserBinding,
+} from '@app/unraid-api/graph/resolvers/sso/session/oidc-browser-binding.js';
+
 export interface OidcSession {
     id: string;
     providerId: string;
     providerUserId: string;
+    browserBindingHash: string;
     createdAt: Date;
     expiresAt: Date;
 }
@@ -20,7 +26,11 @@ export class OidcSessionService {
 
     constructor(@Inject(CACHE_MANAGER) private readonly cacheManager: Cache) {}
 
-    async createSession(providerId: string, providerUserId: string): Promise<string> {
+    async createSession(
+        providerId: string,
+        providerUserId: string,
+        browserBinding: string
+    ): Promise<string> {
         const sessionId = randomUUID();
         const now = new Date();
 
@@ -28,6 +38,7 @@ export class OidcSessionService {
             id: sessionId,
             providerId,
             providerUserId,
+            browserBindingHash: hashOidcBrowserBinding(browserBinding),
             createdAt: now,
             expiresAt: new Date(now.getTime() + this.SESSION_TTL_MS),
         };
@@ -40,7 +51,10 @@ export class OidcSessionService {
         return this.createPaddedToken(sessionId);
     }
 
-    async validateSession(token: string): Promise<{ valid: boolean; username?: string }> {
+    async validateSession(
+        token: string,
+        browserBinding?: string
+    ): Promise<{ valid: boolean; username?: string }> {
         const sessionId = this.extractSessionId(token);
         if (!sessionId || this.sessionsBeingConsumed.has(sessionId)) {
             return { valid: false };
@@ -50,7 +64,7 @@ export class OidcSessionService {
         this.sessionsBeingConsumed.add(sessionId);
         try {
             const session = await this.cacheManager.get<OidcSession>(sessionId);
-            if (!session) {
+            if (!session || !matchesOidcBrowserBinding(session.browserBindingHash, browserBinding)) {
                 return { valid: false };
             }
 

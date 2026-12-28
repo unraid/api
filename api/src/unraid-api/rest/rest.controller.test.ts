@@ -107,7 +107,8 @@ describe('RestController', () => {
                     'https://unraid.mytailnet.ts.net:1443/graphql/api/auth/oidc/callback',
                     mockRequest,
                     oidcService,
-                    expect.any(Logger)
+                    expect.any(Logger),
+                    expect.stringMatching(/^[a-f0-9]{64}$/)
                 );
             });
 
@@ -303,7 +304,8 @@ describe('RestController', () => {
                     customRedirectUri, // Should be exactly as provided, with :1443
                     mockRequest,
                     oidcService,
-                    expect.any(Logger)
+                    expect.any(Logger),
+                    expect.stringMatching(/^[a-f0-9]{64}$/)
                 );
             });
 
@@ -325,7 +327,8 @@ describe('RestController', () => {
                     'http://localhost:3000/graphql/api/auth/oidc/callback',
                     mockRequest,
                     oidcService,
-                    expect.any(Logger)
+                    expect.any(Logger),
+                    expect.stringMatching(/^[a-f0-9]{64}$/)
                 );
             });
 
@@ -344,7 +347,7 @@ describe('RestController', () => {
                 expect(OidcRequestHandler.handleAuthorize).toHaveBeenCalled();
             });
 
-            it('should accept redirect_uri with different hostname if in allowed origins', async () => {
+            it('starts on the allowed callback host before setting a browser cookie', async () => {
                 const mockRequest = createMockRequest('devgen-dev1.local');
 
                 // Mock the config to include the allowed origin
@@ -361,14 +364,14 @@ describe('RestController', () => {
                 );
 
                 expect(mockReply.status).toHaveBeenCalledWith(302);
-                expect(OidcRequestHandler.handleAuthorize).toHaveBeenCalledWith(
-                    'test-provider',
-                    'test-state',
-                    'https://devgen-bad-dev1.local/graphql/api/auth/oidc/callback',
-                    mockRequest,
-                    oidcService,
-                    expect.any(Logger)
+                expect(OidcRequestHandler.handleAuthorize).not.toHaveBeenCalled();
+                expect(mockReply.header).toHaveBeenCalledWith(
+                    'Location',
+                    expect.stringContaining(
+                        'https://devgen-bad-dev1.local/graphql/api/auth/oidc/authorize/'
+                    )
                 );
+                expect(mockReply.header).not.toHaveBeenCalledWith('Set-Cookie', expect.any(String));
             });
 
             describe('integration with centralized validator', () => {
@@ -446,7 +449,18 @@ describe('RestController', () => {
                         expect(mockReply.status).toHaveBeenCalledWith(testCase.expectedStatus);
 
                         if (testCase.shouldSucceed) {
-                            expect(OidcRequestHandler.handleAuthorize).toHaveBeenCalled();
+                            const callback = new URL(testCase.redirectUri);
+                            if (callback.hostname === mockRequest.host) {
+                                expect(OidcRequestHandler.handleAuthorize).toHaveBeenCalled();
+                            } else {
+                                expect(mockReply.header).toHaveBeenCalledWith(
+                                    'Location',
+                                    expect.stringContaining(
+                                        `${callback.origin}/graphql/api/auth/oidc/authorize/`
+                                    )
+                                );
+                                expect(OidcRequestHandler.handleAuthorize).not.toHaveBeenCalled();
+                            }
                         } else {
                             expect(mockReply.send).toHaveBeenCalledWith(
                                 expect.stringContaining(testCase.redirectUri)

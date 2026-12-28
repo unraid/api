@@ -2,6 +2,7 @@ import { Logger } from '@nestjs/common';
 
 import type { FastifyRequest } from '@app/unraid-api/types/fastify.js';
 import { OidcService } from '@app/unraid-api/graph/resolvers/sso/core/oidc.service.js';
+import { OIDC_BROWSER_COOKIE } from '@app/unraid-api/graph/resolvers/sso/session/oidc-browser-binding.js';
 import { OidcStateExtractor } from '@app/unraid-api/graph/resolvers/sso/session/oidc-state-extractor.util.js';
 import {
     extractRequestInfo,
@@ -42,7 +43,8 @@ export class OidcRequestHandler {
         redirectUri: string,
         req: FastifyRequest,
         oidcService: OidcService,
-        logger: Logger
+        logger: Logger,
+        browserBinding: string
     ): Promise<string> {
         const requestInfo = this.extractRequestInfo(req);
 
@@ -54,6 +56,7 @@ export class OidcRequestHandler {
         const authUrl = await oidcService.getAuthorizationUrl({
             providerId,
             state,
+            browserBinding,
             requestOrigin: redirectUri,
             requestOriginInfo: {
                 protocol: requestInfo.protocol,
@@ -92,6 +95,7 @@ export class OidcRequestHandler {
             providerId,
             code,
             state,
+            browserBinding: req.cookies?.[OIDC_BROWSER_COOKIE],
             requestOrigin: requestInfo.baseUrl,
             fullCallbackUrl: requestInfo.fullUrl,
             requestHeaders: req.headers as Record<string, string | string[] | undefined>,

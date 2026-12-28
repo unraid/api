@@ -1,105 +1,83 @@
 import { readFile } from 'node:fs/promises';
 
-import {
-    FileModification,
-    ShouldApplyWithReason,
-} from '@app/unraid-api/unraid-file-modifier/file-modification.js';
+import { OIDC_BROWSER_COOKIE } from '@app/unraid-api/graph/resolvers/sso/session/oidc-browser-binding.js';
+import { FileModification } from '@app/unraid-api/unraid-file-modifier/file-modification.js';
 
 export default class SSOFileModification extends FileModification {
     id: string = 'sso';
     public readonly filePath: string = '/usr/local/emhttp/plugins/dynamix/include/.login.php';
 
+    // The legacy and native WebGUI handlers have different PHP source.
+    protected override async getPregeneratedPatch(): Promise<null> {
+        return null;
+    }
+
+    override async shouldApply() {
+        return super.shouldApply({ checkOsVersion: false });
+    }
+
     protected async generatePatch(overridePath?: string): Promise<string> {
-        // Define the new PHP function to insert
         /* eslint-disable no-useless-escape */
         const newFunction = /** PHP */ `
-function verifyUsernamePasswordAndSSO(string $username, string $password): bool {
-    if ($username != "root") return false;
-
-    $output = exec("/usr/bin/getent shadow $username");
-    if ($output === false) return false;
-    $credentials = explode(":", $output);
-    $valid = password_verify($password, $credentials[1]);
-    if ($valid) {
-        return true;
-    }
+function verifyBrowserBoundSSO(string $password): bool {
     // We may have an SSO token, attempt validation
-    if (strlen($password) > 500) {
+    if (strlen($password) > 500 && strlen($password) <= 2048) {
         if (!preg_match('/^[A-Za-z0-9-_]+\.[A-Za-z0-9-_]+\.[A-Za-z0-9-_]+$/', $password)) {
             my_logger("SSO Login Attempt Failed: Invalid token format");
             return false;
         }
-        $safePassword = escapeshellarg($password);
-
-        $output = array();
-        exec("/etc/rc.d/rc.unraid-api sso validate-token $safePassword 2>&1", $output, $code);
-        my_logger("SSO Login Attempt Code: $code");
-        my_logger("SSO Login Attempt Response: " . print_r($output, true));
-
-        if ($code !== 0) {
+        $browserBinding = $_COOKIE['${OIDC_BROWSER_COOKIE}'] ?? null;
+        if (!is_string($browserBinding) || !preg_match('/^[a-f0-9]{64}$/D', $browserBinding)) {
             return false;
         }
 
-        if (empty($output)) {
+        $process = proc_open(
+            ['/etc/rc.d/rc.unraid-api', 'sso', 'validate-token', '--stdin'],
+            [0 => ['pipe', 'r'], 1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']],
+            $pipes
+        );
+        if (!is_resource($process)) {
             return false;
         }
 
-        try {
-            // Split on first { and take everything after it
-            $jsonParts = explode('{', $output[0], 2);
-            if (count($jsonParts) < 2) {
-                my_logger("SSO Login Attempt Failed: No JSON found in response");
-                return false;
-            }
-            $response = json_decode('{' . $jsonParts[1], true);
-            if (isset($response['valid']) && $response['valid'] === true) {
-                return true;
-            }
-        } catch (Exception $e) {
-            my_logger("SSO Login Attempt Exception: " . $e->getMessage());
-            return false;
+        fwrite($pipes[0], $password . "\\n" . $browserBinding);
+        fclose($pipes[0]);
+        if (proc_close($process) === 0) {
+            setcookie('${OIDC_BROWSER_COOKIE}', '', ['expires' => 1, 'path' => '/', 'httponly' => true, 'samesite' => 'Lax']);
+            return true;
         }
     }
     return false;
 }`;
 
-        const tagToInject =
-            '<?php include "$docroot/plugins/dynamix.my.servers/include/sso-login.php"; ?>';
+        const originalContent = await readFile(this.filePath, 'utf8');
+        const nativeCommand = 'rc.unraid-api sso validate-token $safePassword';
+        const nativeFallback =
+            /^ {4}if \(strlen\(\$password\) > 500\) \{\r?\n[\s\S]*?^ {4}\}\r?\n {4}return false;/m;
+        const legacyPasswordCheck = 'return password_verify($password, $credentials[1]);';
+        const include = '<?php include "$docroot/plugins/dynamix.my.servers/include/sso-login.php"; ?>';
 
-        // Read the file content
-        const originalContent = await readFile(this.filePath, 'utf-8');
-
-        // Create modified content
-        let newContent = originalContent;
-
-        // Add new function after the opening PHP tag
-        newContent = newContent.replace(/<\?php\s*(\r?\n|\r)*/, `<?php\n\n${newFunction}\n`);
-
-        // Replace the old function call
-        newContent = newContent.replace(
-            /!verifyUsernamePassword\(\$username, \$password\)/g,
-            '!verifyUsernamePasswordAndSSO($username, $password)'
-        );
-
-        // Inject the PHP include tag
-        newContent = newContent.replace(/<\/form>/i, `</form>\n${tagToInject}`);
-
-        // Create and return the patch
-        return this.createPatchWithDiff(overridePath ?? this.filePath, originalContent, newContent);
-    }
-
-    async shouldApply(): Promise<ShouldApplyWithReason> {
-        const superShouldApply = await super.shouldApply();
-        if (!superShouldApply.shouldApply) {
-            return superShouldApply;
+        let newContent: string;
+        if (originalContent.match(nativeFallback)?.[0].includes(nativeCommand)) {
+            newContent = originalContent.replace(
+                nativeFallback,
+                '    return verifyBrowserBoundSSO($password);'
+            );
+        } else if (
+            !originalContent.includes(nativeCommand) &&
+            originalContent.includes(legacyPasswordCheck)
+        ) {
+            newContent = originalContent
+                .replace(
+                    legacyPasswordCheck,
+                    'return password_verify($password, $credentials[1]) || verifyBrowserBoundSSO($password);'
+                )
+                .replace(/<\/form>/i, `</form>\n${include}`);
+        } else {
+            throw new Error('Unrecognized WebGUI SSO handler');
         }
+        newContent = newContent.replace(/^<\?php\r?\n/, `<?php\n\n${newFunction}\n`);
 
-        // Always apply SSO modification to support OIDC authentication
-        // OIDC providers are now configured through the web interface
-        // and the modification is needed for the authentication flow to work
-        return {
-            shouldApply: true,
-            reason: 'SSO/OIDC support is always enabled for authentication',
-        };
+        return this.createPatchWithDiff(overridePath ?? this.filePath, originalContent, newContent);
     }
 }

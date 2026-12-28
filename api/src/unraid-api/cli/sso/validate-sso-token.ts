@@ -8,10 +8,17 @@ import { Agent, fetch } from 'undici';
 import type { ValidateOidcSessionQuery } from '@app/unraid-api/cli/generated/graphql.js';
 import { PATHS_LOCAL_SESSION_FILE } from '@app/environment.js';
 import { VALIDATE_OIDC_SESSION_QUERY } from '@app/unraid-api/cli/queries/validate-oidc-session.query.js';
+import {
+    isOidcBrowserBinding,
+    OIDC_BROWSER_COOKIE,
+} from '@app/unraid-api/graph/resolvers/sso/session/oidc-browser-binding.js';
 
 type ValidationResult = { error: null; valid: true; username: string } | { error: string; valid: false };
 
-export async function validateSsoToken(token: string): Promise<ValidationResult> {
+export async function validateSsoToken(
+    token: string,
+    browserBinding?: string
+): Promise<ValidationResult> {
     if (!token.trim()) {
         return { error: 'Invalid token provided', valid: false };
     }
@@ -35,6 +42,9 @@ export async function validateSsoToken(token: string): Promise<ValidationResult>
                 headers: {
                     'Content-Type': 'application/json',
                     Origin: 'http://localhost',
+                    ...(isOidcBrowserBinding(browserBinding) && {
+                        Cookie: `${OIDC_BROWSER_COOKIE}=${browserBinding}`,
+                    }),
                     'x-local-session': localSession,
                 },
                 body: JSON.stringify({

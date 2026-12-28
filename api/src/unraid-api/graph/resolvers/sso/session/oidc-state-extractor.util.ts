@@ -36,7 +36,8 @@ export class OidcStateExtractor {
      */
     static async extractAndValidateState(
         state: string,
-        stateService: OidcStateService
+        stateService: OidcStateService,
+        browserBinding: string
     ): Promise<StateExtractionResult> {
         // First extract provider ID for routing
         const { providerId } = this.extractProviderFromState(state, stateService);
@@ -46,7 +47,11 @@ export class OidcStateExtractor {
         }
 
         // Then validate the full encrypted state
-        const stateValidation = await stateService.validateSecureState(state, providerId);
+        const stateValidation = await stateService.validateSecureState(
+            state,
+            providerId,
+            browserBinding
+        );
         if (!stateValidation.isValid) {
             throw new UnauthorizedException(`Invalid state: ${stateValidation.error}`);
         }

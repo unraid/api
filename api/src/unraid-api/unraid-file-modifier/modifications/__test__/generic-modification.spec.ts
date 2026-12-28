@@ -1,5 +1,5 @@
 import { Logger } from '@nestjs/common';
-import { copyFile, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { copyFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -137,6 +137,38 @@ async function testInvalidModification(testCase: ModificationTestCase) {
 const allTestCases = [...patchTestCases, ...simpleTestCases];
 
 describe('File modifications', () => {
+    test('patches and restores the native WebGUI SSO handler', async () => {
+        const filePath = await copyFixture('.login.php');
+        const legacy = await readFile(filePath, 'utf8');
+        const passwordCheck = 'return password_verify($password, $credentials[1]);';
+        const native = legacy.replace(
+            passwordCheck,
+            `if (password_verify($password, $credentials[1])) {
+        return true;
+    }
+    if (strlen($password) > 500) {
+        $safePassword = escapeshellarg($password);
+        exec("/etc/rc.d/rc.unraid-api sso validate-token $safePassword 2>&1", $output, $code);
+        return $code === 0;
+    }
+    return false;`
+        );
+        await writeFile(filePath, native);
+
+        const patcher = new SSOFileModification(new Logger());
+        // @ts-expect-error - Use the disposable fixture instead of the system login file.
+        patcher.filePath = filePath;
+        await expect(patcher.shouldApply()).resolves.toMatchObject({ shouldApply: true });
+        await patcher.apply();
+        const patched = await readFile(filePath, 'utf8');
+        expect(patched).toContain('return verifyBrowserBoundSSO($password);');
+        expect(patched).toContain('if (password_verify($password, $credentials[1]))');
+        expect(patched).toContain("'validate-token', '--stdin'");
+        expect(patched).not.toContain('sso validate-token $safePassword');
+        await patcher.rollback();
+        await expect(readFile(filePath, 'utf8')).resolves.toBe(native);
+    });
+
     test.each(allTestCases)(
         `$fileName modifier correctly applies to fresh install`,
         async (testCase) => {

@@ -20,11 +20,17 @@ try {
         command === 'sso' &&
         subcommand === 'validate-token' &&
         token &&
-        !token.startsWith('-') &&
+        (token === '--stdin' || !token.startsWith('-')) &&
         remaining.length === 0
     ) {
         const { validateSsoToken } = await import('@app/unraid-api/cli/sso/validate-sso-token.js');
-        const result = await validateSsoToken(token);
+        let browserBinding: string | undefined;
+        let sessionToken = token;
+        if (token === '--stdin') {
+            const { text } = await import('node:stream/consumers');
+            [sessionToken, browserBinding] = (await text(process.stdin)).split('\n');
+        }
+        const result = await validateSsoToken(sessionToken, browserBinding);
         console.log(JSON.stringify(result));
         process.exitCode = result.valid ? 0 : 1;
     } else {
