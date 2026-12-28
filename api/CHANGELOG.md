@@ -1,5 +1,12 @@
 # Changelog
 
+## [4.37.19](https://github.com/unraid/api/compare/v4.37.18...v4.37.19) (2026-12-28)
+
+
+### Bug Fixes
+
+* **auth:** improve WebGUI single sign-on session handling ([266e904](https://github.com/unraid/api/commit/266e90436f5c3010d78022cccff5999f7f205d51))
+
 ## [4.37.18](https://github.com/unraid/api/compare/v4.37.17...v4.37.18) (2026-12-24)
 
 
