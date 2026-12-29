@@ -1,5 +1,12 @@
 # Changelog
 
+## [4.37.20](https://github.com/unraid/api/compare/v4.37.19...v4.37.20) (2026-12-29)
+
+
+### Bug Fixes
+
+* **plugin:** preserve query callbacks through the WebGUI redirect ([#2184](https://github.com/unraid/api/issues/2184)) ([cf94f32](https://github.com/unraid/api/commit/cf94f329242cea47a8383383cab6fec157719f81))
+
 ## [4.37.19](https://github.com/unraid/api/compare/v4.37.18...v4.37.19) (2026-12-28)
 
 
