@@ -48,10 +48,10 @@
                     return `${baseUrl}#data=${hashData}`;
                 }
 
-                // Fallback: accept legacy ?data= input and convert it to hash-based data.
+                // Match the callback reader's fragment encoding when moving legacy query data.
                 const queryData = search.get('data');
                 if (queryData) {
-                    const encoded = encodeURIComponent(queryData);
+                    const encoded = encodeURI(queryData);
                     return `${baseUrl}#data=${encoded}`;
                 }
 
