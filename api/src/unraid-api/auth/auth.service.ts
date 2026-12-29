@@ -15,11 +15,7 @@ import { ApiKeyService } from '@app/unraid-api/auth/api-key.service.js';
 import { resolveSubjectFromUser } from '@app/unraid-api/auth/casbin/resolve-subject.util.js';
 import { CookieService } from '@app/unraid-api/auth/cookie.service.js';
 import { LocalSessionService } from '@app/unraid-api/auth/local-session.service.js';
-import {
-    ApiKey,
-    CreateApiKeyInput,
-    Permission,
-} from '@app/unraid-api/graph/resolvers/api-key/api-key.model.js';
+import { CreateApiKeyInput, Permission } from '@app/unraid-api/graph/resolvers/api-key/api-key.model.js';
 import { UserAccount } from '@app/unraid-api/graph/user/user.model.js';
 import { FastifyRequest } from '@app/unraid-api/types/fastify.js';
 import { batchProcess, handleAuthError } from '@app/utils.js';
@@ -27,7 +23,6 @@ import { batchProcess, handleAuthError } from '@app/utils.js';
 @Injectable()
 export class AuthService {
     private readonly logger = new Logger(AuthService.name);
-    private readonly apiKeyAuthorization = new Map<string, Promise<ApiKey | null>>();
 
     private logTrace(message: string): void {
         const traceLogger = this.logger as unknown as { trace?: (msg: string) => void };
@@ -86,16 +81,15 @@ export class AuthService {
 
     async validateApiKeyCasbin(apiKey: string): Promise<UserAccount> {
         try {
-            const storedKey = await this.apiKeyService.findCurrentByKey(apiKey);
-            if (!storedKey) {
+            const apiKeyEntity = await this.apiKeyService.findByKey(apiKey);
+
+            if (!apiKeyEntity) {
                 throw new UnauthorizedException('Invalid API key');
             }
 
-            const apiKeyEntity = await this.refreshApiKeyAuthorization(storedKey.id);
-            if (!apiKeyEntity || apiKeyEntity.key !== apiKey) {
-                throw new UnauthorizedException('Invalid API key');
-            }
-
+            apiKeyEntity.roles ??= [];
+            await this.syncApiKeyRoles(apiKeyEntity.id, apiKeyEntity.roles);
+            await this.syncApiKeyPermissions(apiKeyEntity.id, apiKeyEntity.permissions);
             this.logger.debug(
                 `Validating API key with roles: ${JSON.stringify(
                     await this.authzService.getRolesForUser(apiKeyEntity.id)
@@ -106,7 +100,7 @@ export class AuthService {
                 id: apiKeyEntity.id,
                 name: apiKeyEntity.name,
                 description: apiKeyEntity.description ?? `API Key ${apiKeyEntity.name}`,
-                roles: apiKeyEntity.roles ?? [],
+                roles: apiKeyEntity.roles,
                 permissions: apiKeyEntity.permissions,
             };
         } catch (error: unknown) {
@@ -171,34 +165,6 @@ export class AuthService {
         }
     }
 
-    public async refreshApiKeyAuthorization(apiKeyId: string): Promise<ApiKey | null> {
-        const previous = this.apiKeyAuthorization.get(apiKeyId);
-        const refresh = (previous?.catch(() => undefined) ?? Promise.resolve()).then(async () => {
-            const apiKey = await this.apiKeyService.findCurrentById(apiKeyId);
-            await this.syncApiKeyRoles(apiKeyId, apiKey?.roles ?? []);
-            await this.syncApiKeyPermissions(apiKeyId, apiKey?.permissions ?? []);
-            return apiKey;
-        });
-        this.apiKeyAuthorization.set(apiKeyId, refresh);
-
-        try {
-            return await refresh;
-        } finally {
-            if (this.apiKeyAuthorization.get(apiKeyId) === refresh) {
-                this.apiKeyAuthorization.delete(apiKeyId);
-            }
-        }
-    }
-
-    public async refreshCommittedApiKeyAuthorization(apiKeyId: string): Promise<void> {
-        try {
-            await this.refreshApiKeyAuthorization(apiKeyId);
-        } catch (error) {
-            // The key is committed. Authentication retries the refresh and rejects the key on failure.
-            this.logger.warn('Could not refresh authorization after an API key change', error);
-        }
-    }
-
     public async syncApiKeyRoles(apiKeyId: string, roles: string[]): Promise<void> {
         try {
             // Get existing roles and convert to Set
@@ -211,12 +177,11 @@ export class AuthService {
             // Calculate roles to remove (in existing but not in new)
             const rolesToRemove = Array.from(existingRolesSet).filter((role) => !newRolesSet.has(role));
 
-            for (const role of rolesToRemove) {
-                await this.authzService.deleteRoleForUser(apiKeyId, role);
-            }
-            for (const role of rolesToAdd) {
-                await this.authzService.addRoleForUser(apiKeyId, role);
-            }
+            // Perform role updates
+            await Promise.all([
+                ...rolesToAdd.map((role) => this.authzService.addRoleForUser(apiKeyId, role)),
+                ...rolesToRemove.map((role) => this.authzService.deleteRoleForUser(apiKeyId, role)),
+            ]);
         } catch (error: unknown) {
             handleAuthError(this.logger, 'Failed to sync roles for API key', error, { apiKeyId });
         }
@@ -261,18 +226,17 @@ export class AuthService {
                 policy[1] === permission.resource && policy[2] === permission.action;
 
             // Keep unchanged grants available to other requests while this key authenticates.
-            const removed = await batchProcess(
-                existing.filter(
-                    (policy) => !permissionActions.some((permission) => matches(policy, permission))
-                ),
-                ([, resource, action]) =>
-                    this.authzService.deletePermissionForUser(apiKeyId, resource, action)
+            await Promise.all(
+                existing
+                    .filter(
+                        (policy) => !permissionActions.some((permission) => matches(policy, permission))
+                    )
+                    .map(([, resource, action]) =>
+                        this.authzService.deletePermissionForUser(apiKeyId, resource, action)
+                    )
             );
-            if (removed.errorOccurred) {
-                throw removed.errors[0];
-            }
 
-            const added = await batchProcess(
+            const { errors, errorOccurred: errorOccured } = await batchProcess(
                 permissionActions.filter(
                     (permission) => !existing.some((policy) => matches(policy, permission))
                 ),
@@ -280,8 +244,8 @@ export class AuthService {
                     this.authzService.addPermissionForUser(apiKeyId, resource, action)
             );
 
-            if (added.errorOccurred) {
-                throw added.errors[0];
+            if (errorOccured) {
+                this.logger.warn(`Some permissions failed to sync for API key ${apiKeyId}:`, errors);
             }
         } catch (error: unknown) {
             handleAuthError(this.logger, 'Failed to sync permissions for API key', error, { apiKeyId });
@@ -293,12 +257,21 @@ export class AuthService {
             throw new UnauthorizedException('API key ID and role are required');
         }
 
+        const apiKey = await this.apiKeyService.findById(apiKeyId);
+
+        if (!apiKey) {
+            throw new UnauthorizedException('API key not found');
+        }
+
         try {
-            const keyExists = await this.apiKeyService.setRole(apiKeyId, role, true);
-            if (!keyExists) {
-                throw new UnauthorizedException('API key not found');
+            if (!apiKey.roles) {
+                apiKey.roles = [];
             }
-            await this.refreshCommittedApiKeyAuthorization(apiKeyId);
+            if (!apiKey.roles.includes(role)) {
+                apiKey.roles.push(role);
+                await this.apiKeyService.saveApiKey(apiKey);
+                await this.authzService.addRoleForUser(apiKeyId, role);
+            }
 
             return true;
         } catch (error: unknown) {
@@ -311,12 +284,19 @@ export class AuthService {
             throw new UnauthorizedException('API key ID and role are required');
         }
 
+        const apiKey = await this.apiKeyService.findById(apiKeyId);
+
+        if (!apiKey) {
+            throw new UnauthorizedException('API key not found');
+        }
+
         try {
-            const keyExists = await this.apiKeyService.setRole(apiKeyId, role, false);
-            if (!keyExists) {
-                throw new UnauthorizedException('API key not found');
+            if (!apiKey.roles) {
+                apiKey.roles = [];
             }
-            await this.refreshCommittedApiKeyAuthorization(apiKeyId);
+            apiKey.roles = apiKey.roles.filter((r) => r !== role);
+            await this.apiKeyService.saveApiKey(apiKey);
+            await this.authzService.deleteRoleForUser(apiKeyId, role);
 
             return true;
         } catch (error: unknown) {

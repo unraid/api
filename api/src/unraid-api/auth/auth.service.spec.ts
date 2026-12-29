@@ -110,8 +110,7 @@ describe('AuthService', () => {
                 ],
             };
 
-            vi.spyOn(apiKeyService, 'findCurrentByKey').mockResolvedValue(apiKeyWithOnlyPermissions);
-            vi.spyOn(apiKeyService, 'findCurrentById').mockResolvedValue(apiKeyWithOnlyPermissions);
+            vi.spyOn(apiKeyService, 'findByKey').mockResolvedValue(apiKeyWithOnlyPermissions);
             vi.spyOn(authService, 'syncApiKeyRoles').mockResolvedValue(undefined);
             vi.spyOn(authService, 'syncApiKeyPermissions').mockResolvedValue(undefined);
             vi.spyOn(authzService, 'getRolesForUser').mockResolvedValue([]);
@@ -218,58 +217,33 @@ describe('AuthService', () => {
         });
     });
 
-    describe('refreshApiKeyAuthorization', () => {
-        it('waits for the earlier refresh and reads the latest committed roles', async () => {
-            const earlierRefreshStarted = Promise.withResolvers<void>();
-            const finishEarlierRefresh = Promise.withResolvers<void>();
-            const latestKey = { ...mockApiKey, roles: [Role.VIEWER] };
-            const load = vi
-                .spyOn(apiKeyService, 'findCurrentById')
-                .mockResolvedValueOnce(mockApiKey)
-                .mockResolvedValue(latestKey);
-            const syncRoles = vi
-                .spyOn(authService, 'syncApiKeyRoles')
-                .mockImplementationOnce(() => {
-                    earlierRefreshStarted.resolve();
-                    return finishEarlierRefresh.promise;
-                })
-                .mockResolvedValue(undefined);
-            vi.spyOn(authService, 'syncApiKeyPermissions').mockResolvedValue(undefined);
-
-            const earlier = authService.refreshApiKeyAuthorization(mockApiKey.id);
-            await earlierRefreshStarted.promise;
-            const later = authService.refreshApiKeyAuthorization(mockApiKey.id);
-            expect(load).toHaveBeenCalledOnce();
-            finishEarlierRefresh.resolve();
-
-            await expect(earlier).resolves.toEqual(mockApiKey);
-            await expect(later).resolves.toEqual(latestKey);
-            expect(syncRoles.mock.calls).toEqual([
-                [mockApiKey.id, [Role.GUEST]],
-                [mockApiKey.id, [Role.VIEWER]],
-            ]);
-        });
-    });
-
     describe('addRoleToApiKey', () => {
-        it('updates authorization after the role is saved', async () => {
-            const saved = Promise.withResolvers<boolean>();
-            const persist = vi.spyOn(apiKeyService, 'setRole').mockReturnValue(saved.promise);
-            const refresh = vi
-                .spyOn(authService, 'refreshApiKeyAuthorization')
-                .mockResolvedValue(mockApiKey);
+        it('should add role to API key', async () => {
+            const apiKeyId = 'test-id';
+            const role = Role.GUEST;
 
-            const add = authService.addRoleToApiKey(mockApiKey.id, Role.VIEWER);
-            expect(persist).toHaveBeenCalledWith(mockApiKey.id, Role.VIEWER, true);
-            expect(refresh).not.toHaveBeenCalled();
-            saved.resolve(true);
+            const mockApiKeyWithoutRole = {
+                ...mockApiKey,
+                roles: [Role.ADMIN],
+            };
 
-            await expect(add).resolves.toBe(true);
-            expect(refresh).toHaveBeenCalledWith(mockApiKey.id);
+            vi.spyOn(apiKeyService, 'findById').mockResolvedValue(mockApiKeyWithoutRole);
+            vi.spyOn(apiKeyService, 'saveApiKey').mockResolvedValue();
+            vi.spyOn(authzService, 'addRoleForUser').mockResolvedValue(true);
+
+            const result = await authService.addRoleToApiKey(apiKeyId, role);
+
+            expect(result).toBe(true);
+            expect(apiKeyService.findById).toHaveBeenCalledWith(apiKeyId);
+            expect(apiKeyService.saveApiKey).toHaveBeenCalledWith({
+                ...mockApiKeyWithoutRole,
+                roles: [Role.ADMIN, role],
+            });
+            expect(authzService.addRoleForUser).toHaveBeenCalledWith(apiKeyId, role);
         });
 
         it('should throw UnauthorizedException for invalid API key', async () => {
-            vi.spyOn(apiKeyService, 'setRole').mockResolvedValue(false);
+            vi.spyOn(apiKeyService, 'findById').mockResolvedValue(null);
 
             await expect(authService.addRoleToApiKey('invalid-id', Role.GUEST)).rejects.toThrow(
                 UnauthorizedException
@@ -278,22 +252,26 @@ describe('AuthService', () => {
     });
 
     describe('removeRoleFromApiKey', () => {
-        it('updates authorization after the removal is saved', async () => {
-            const persist = vi.spyOn(apiKeyService, 'setRole').mockResolvedValue(true);
-            const refresh = vi
-                .spyOn(authService, 'refreshApiKeyAuthorization')
-                .mockResolvedValue(mockApiKey);
+        it('should remove role from API key', async () => {
+            const apiKey = { ...mockApiKey, roles: [Role.ADMIN, Role.GUEST] };
 
-            await expect(authService.removeRoleFromApiKey(mockApiKey.id, Role.GUEST)).resolves.toBe(
-                true
-            );
+            vi.spyOn(apiKeyService, 'findById').mockResolvedValue(apiKey);
+            vi.spyOn(apiKeyService, 'saveApiKey').mockResolvedValue();
+            vi.spyOn(authzService, 'deleteRoleForUser').mockResolvedValue(true);
 
-            expect(persist).toHaveBeenCalledWith(mockApiKey.id, Role.GUEST, false);
-            expect(refresh).toHaveBeenCalledWith(mockApiKey.id);
+            const result = await authService.removeRoleFromApiKey(apiKey.id, Role.ADMIN);
+
+            expect(result).toBe(true);
+            expect(apiKeyService.findById).toHaveBeenCalledWith(apiKey.id);
+            expect(apiKeyService.saveApiKey).toHaveBeenCalledWith({
+                ...apiKey,
+                roles: [Role.GUEST],
+            });
+            expect(authzService.deleteRoleForUser).toHaveBeenCalledWith(apiKey.id, Role.ADMIN);
         });
 
         it('should throw UnauthorizedException for invalid API key', async () => {
-            vi.spyOn(apiKeyService, 'setRole').mockResolvedValue(false);
+            vi.spyOn(apiKeyService, 'findById').mockResolvedValue(null);
 
             await expect(authService.removeRoleFromApiKey('invalid-id', Role.GUEST)).rejects.toThrow(
                 UnauthorizedException

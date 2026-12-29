@@ -38,7 +38,7 @@ export class ApiKeyResolver {
         @GraphqlUser() user: UserAccount
     ): Promise<ApiKey | null> {
         this.authService.requireApiKeyAdministrator(user);
-        return this.apiKeyService.findCurrentById(id);
+        return this.apiKeyService.findById(id);
     }
 
     @Query(() => [Role], { description: 'All possible roles for API keys' })

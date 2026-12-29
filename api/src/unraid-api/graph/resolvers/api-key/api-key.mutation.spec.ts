@@ -61,7 +61,7 @@ describe('ApiKeyMutationsResolver', () => {
             };
 
             vi.spyOn(apiKeyService, 'create').mockResolvedValue(mockApiKey);
-            vi.spyOn(authService, 'refreshApiKeyAuthorization').mockResolvedValue(mockApiKey);
+            vi.spyOn(authService, 'syncApiKeyRoles').mockResolvedValue();
 
             const result = await resolver.create(input, admin);
 
@@ -74,7 +74,7 @@ describe('ApiKeyMutationsResolver', () => {
                 permissions: [],
                 allowExisting: true,
             });
-            expect(authService.refreshApiKeyAuthorization).toHaveBeenCalledWith(mockApiKey.id);
+            expect(authService.syncApiKeyRoles).toHaveBeenCalledWith(mockApiKey.id, mockApiKey.roles);
         });
 
         it('should throw if API key creation fails', async () => {
@@ -88,7 +88,7 @@ describe('ApiKeyMutationsResolver', () => {
             await expect(resolver.create(input, admin)).rejects.toThrow('Create failed');
         });
 
-        it('returns the committed key if authorization refresh fails', async () => {
+        it('should throw if role synchronization fails', async () => {
             const input: CreateApiKeyInput = {
                 name: 'Sync Fail API Key',
                 description: 'Should fail sync',
@@ -96,10 +96,8 @@ describe('ApiKeyMutationsResolver', () => {
                 permissions: [],
             };
             vi.spyOn(apiKeyService, 'create').mockResolvedValue(mockApiKey);
-            vi.spyOn(authService, 'refreshApiKeyAuthorization').mockRejectedValue(
-                new Error('Sync failed')
-            );
-            await expect(resolver.create(input, admin)).resolves.toEqual(mockApiKey);
+            vi.spyOn(authService, 'syncApiKeyRoles').mockRejectedValue(new Error('Sync failed'));
+            await expect(resolver.create(input, admin)).rejects.toThrow('Sync failed');
         });
 
         it('should throw if input validation fails (empty name)', async () => {
@@ -122,10 +120,14 @@ describe('ApiKeyMutationsResolver', () => {
                 AuthAction.CREATE_ANY
             );
             const create = vi.spyOn(apiKeyService, 'create').mockResolvedValue(mockApiKey);
+            const sync = vi
+                .spyOn(authService, 'syncApiKeyRoles')
+                .mockRejectedValue(new Error('Sync failed'));
 
             await expect(resolver.create(input, delegatedUser)).resolves.toEqual(mockApiKey);
 
             expect(create).toHaveBeenCalledWith({ ...input, overwrite: false, allowExisting: false });
+            expect(sync).not.toHaveBeenCalled();
         });
 
         it.each<{ restriction: string; options: Partial<CreateApiKeyInput> }>([
