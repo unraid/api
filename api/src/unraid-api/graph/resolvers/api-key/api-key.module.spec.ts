@@ -120,7 +120,7 @@ it('passes the authenticated principal through the key creation field and enforc
         .overrideProvider(ApiKeyService)
         .useValue({
             create,
-            findByKey: (secret: string) => keys.find(({ key }) => key === secret),
+            findCurrentByKey: async (secret: string) => keys.find(({ key }) => key === secret),
             findCurrentById: async (id: string) => keys.find((key) => key.id === id),
         })
         .compile();

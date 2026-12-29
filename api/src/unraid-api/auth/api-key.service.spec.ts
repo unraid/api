@@ -681,6 +681,18 @@ describe('ApiKeyService', () => {
             };
         });
 
+        it('rejects an incomplete directory snapshot when an existing file cannot be read', async () => {
+            vi.mocked<(path: string) => Promise<string[]>>(readdir).mockResolvedValue([
+                'available.json',
+                'unreadable.json',
+            ]);
+            vi.mocked(readFile)
+                .mockResolvedValueOnce(JSON.stringify(loadMockApiKey))
+                .mockRejectedValueOnce(Object.assign(new Error('Device read failed'), { code: 'EIO' }));
+
+            await expect(apiKeyService.loadAllFromDisk()).rejects.toThrow('Device read failed');
+        });
+
         it('should load and parse all JSON files', async () => {
             const mockFiles = ['key1.json', 'key2.json', 'key.json.swap.tmp', 'notakey.txt'];
             const secondKey = { ...loadMockApiKey, id: 'second-id', key: 'second-key' };
@@ -853,15 +865,12 @@ describe('ApiKeyService', () => {
             expect(readFile).toHaveBeenCalledWith(join(mockBasePath, 'test.json'), 'utf8');
         });
 
-        it('should return null when file read fails', async () => {
-            vi.mocked(readFile).mockRejectedValue(new Error('File read failed'));
-
-            const result = await apiKeyService['loadApiKeyFile']('test.json');
-
-            expect(result).toBeNull();
-            expect(mockLogger.warn).toHaveBeenCalledWith(
-                expect.stringContaining('Error reading API key file test.json')
+        it('skips a file deleted between listing and reading', async () => {
+            vi.mocked(readFile).mockRejectedValue(
+                Object.assign(new Error('File missing'), { code: 'ENOENT' })
             );
+
+            await expect(apiKeyService['loadApiKeyFile']('test.json')).resolves.toBeNull();
         });
 
         it('should return null on corrupted JSON', async () => {

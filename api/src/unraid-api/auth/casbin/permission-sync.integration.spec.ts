@@ -98,7 +98,7 @@ describe('Concurrent custom API key authorization', () => {
                 PrefixedID,
                 {
                     provide: ApiKeyService,
-                    useValue: { findByKey: () => key, findCurrentById: async () => key },
+                    useValue: { findCurrentByKey: async () => key, findCurrentById: async () => key },
                 },
                 { provide: CookieService, useValue: {} },
                 { provide: LocalSessionService, useValue: {} },

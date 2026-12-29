@@ -86,7 +86,7 @@ export class AuthService {
 
     async validateApiKeyCasbin(apiKey: string): Promise<UserAccount> {
         try {
-            const storedKey = await this.apiKeyService.findByKey(apiKey);
+            const storedKey = await this.apiKeyService.findCurrentByKey(apiKey);
             if (!storedKey) {
                 throw new UnauthorizedException('Invalid API key');
             }

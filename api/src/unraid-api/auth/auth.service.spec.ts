@@ -110,7 +110,7 @@ describe('AuthService', () => {
                 ],
             };
 
-            vi.spyOn(apiKeyService, 'findByKey').mockResolvedValue(apiKeyWithOnlyPermissions);
+            vi.spyOn(apiKeyService, 'findCurrentByKey').mockResolvedValue(apiKeyWithOnlyPermissions);
             vi.spyOn(apiKeyService, 'findCurrentById').mockResolvedValue(apiKeyWithOnlyPermissions);
             vi.spyOn(authService, 'syncApiKeyRoles').mockResolvedValue(undefined);
             vi.spyOn(authService, 'syncApiKeyPermissions').mockResolvedValue(undefined);

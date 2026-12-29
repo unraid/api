@@ -11,6 +11,7 @@ import { ensureDirSync } from 'fs-extra';
 import { GraphQLError } from 'graphql';
 import { v4 as uuidv4 } from 'uuid';
 
+import { AppError } from '@app/core/errors/app-error.js';
 import { resolveFileInDirectory } from '@app/core/utils/files/resolve-file-in-directory.js';
 import { environment } from '@app/environment.js';
 import { getters } from '@app/store/index.js';
@@ -231,14 +232,9 @@ export class ApiKeyService implements OnModuleInit {
         const jsonFiles = files.filter((file) => file.endsWith('.json'));
 
         for (const file of jsonFiles) {
-            try {
-                const apiKey = await this.loadApiKeyFile(file);
-
-                if (apiKey) {
-                    apiKeys.push(apiKey);
-                }
-            } catch (err) {
-                this.logger.error(`Error loading API key from file ${file}: ${err}`);
+            const apiKey = await this.loadApiKeyFile(file);
+            if (apiKey) {
+                apiKeys.push(apiKey);
             }
         }
 
@@ -284,9 +280,20 @@ export class ApiKeyService implements OnModuleInit {
                 return null;
             }
 
-            this.logger.warn(`Error reading API key file ${file}: ${error}`);
+            if (error instanceof AppError || error instanceof TypeError) {
+                this.logger.warn(`Invalid API key file ${file}: ${error}`);
+                return null;
+            }
 
-            return null;
+            if (
+                error instanceof Error &&
+                'code' in error &&
+                (error.code === 'ENOENT' || error.code === 'EISDIR')
+            ) {
+                return null;
+            }
+
+            throw error;
         }
     }
 
@@ -314,6 +321,10 @@ export class ApiKeyService implements OnModuleInit {
 
     findByKey(key: string): ApiKey | null {
         return this.findByField('key', key);
+    }
+
+    public async findCurrentByKey(key: string): Promise<ApiKey | null> {
+        return this.enqueueStorageOperation(async () => this.findByKey(key));
     }
 
     private generateApiKey(): string {
