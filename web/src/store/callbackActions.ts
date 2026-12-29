@@ -11,6 +11,7 @@ import { useAccountStore } from '~/store/account';
 import {
   getCallbackPayloadError,
   getRefreshServerStateOptions,
+  hasKeyAction,
   isAccountSignInAction,
   isAccountSignOutAction,
   isExternalCallbackPayload,
@@ -171,18 +172,33 @@ export const useCallbackActionsStore = defineStore('callbackActions', () => {
     return 'Unknown callback action error';
   };
 
+  const clearCallbackDataFromUrl = () => {
+    const current = new URL(window.location.href);
+    current.searchParams.delete('data');
+    if (current.hash.startsWith('#data=')) current.hash = '';
+    window.history.replaceState(null, '', current.pathname + current.search + current.hash);
+  };
+
   const watcher = () => {
     const callbackDataInCurrentUrl = getCallbackDataInCurrentUrl();
-    if (callbackDataInCurrentUrl && callbackDataInCurrentUrl === lastWatchedCallbackData) {
+    if (!callbackDataInCurrentUrl || callbackDataInCurrentUrl === lastWatchedCallbackData) {
       return;
     }
 
-    const result = providedWatcher();
+    let result: QueryPayloads | undefined;
+    try {
+      result = providedWatcher();
+    } catch {
+      callbackData.value = undefined;
+      callbackError.value =
+        'The callback could not be read. Open the action from your server and try again.';
+      callbackStatus.value = 'error';
+      clearCallbackDataFromUrl();
+      return;
+    }
     if (result) {
-      if (callbackDataInCurrentUrl) {
-        lastWatchedCallbackData = callbackDataInCurrentUrl;
-      }
-      void saveCallbackData(result, { requireNonce: Boolean(callbackDataInCurrentUrl) });
+      lastWatchedCallbackData = callbackDataInCurrentUrl;
+      void saveCallbackData(result, { requireNonce: true });
     }
   };
 
@@ -194,6 +210,7 @@ export const useCallbackActionsStore = defineStore('callbackActions', () => {
       callbackData.value = undefined;
       callbackError.value = 'Callback request is not active or has expired';
       callbackStatus.value = 'error';
+      if (options.requireNonce) clearCallbackDataFromUrl();
       return;
     }
 
@@ -240,9 +257,11 @@ export const useCallbackActionsStore = defineStore('callbackActions', () => {
   };
 
   const updateResolvedCallbackStatus = () => {
-    if (!isExternalCallbackPayload(callbackData.value)) {
+    if (callbackError.value || !isExternalCallbackPayload(callbackData.value)) {
       return;
     }
+
+    if (hasKeyAction(callbackData.value.actions) && callbackCallsCompleted.value === false) return;
 
     const nextStatus = resolveCallbackStatus({
       actions: callbackData.value.actions,
@@ -259,16 +278,26 @@ export const useCallbackActionsStore = defineStore('callbackActions', () => {
     for (const action of actions) {
       console.debug('[redirectToCallbackType] actionType', action.type);
       await executeCallbackAction(action);
+      if (isKeyAction(action) && getInstallKeyStore().keyInstallStatus === 'failed') break;
     }
 
     const refreshServerStateOptions = getRefreshServerStateOptions(actions);
-    if (refreshServerStateOptions) {
+    if (refreshServerStateOptions?.requireUsableKey) {
+      if (
+        getInstallKeyStore().keyInstallStatus !== 'failed' &&
+        !(await getServerStore().refreshServerState(refreshServerStateOptions))
+      ) {
+        throw new Error(
+          'The WebGUI could not confirm license registration. Check Tools → Registration.'
+        );
+      }
+    } else if (refreshServerStateOptions) {
       callbackReconciliationPending.value = true;
-      void Promise.resolve(getServerStore().refreshServerState(refreshServerStateOptions)).finally(
-        () => {
+      void Promise.resolve(getServerStore().refreshServerState(refreshServerStateOptions))
+        .catch(() => false)
+        .finally(() => {
           callbackReconciliationPending.value = false;
-        }
-      );
+        });
     }
 
     if (isSingleUpdateOsActionCallback(actions)) {
@@ -281,9 +310,11 @@ export const useCallbackActionsStore = defineStore('callbackActions', () => {
 
   const redirectToCallbackType = async () => {
     console.debug('[redirectToCallbackType]');
+    const isIncomingCallback = callbackData.value?.type === 'forUpc';
     callbackError.value = getCallbackPayloadError(callbackData.value);
     if (!isExternalCallbackPayload(callbackData.value)) {
-      callbackStatus.value = 'ready';
+      callbackStatus.value = isIncomingCallback ? 'error' : 'ready';
+      if (callbackStatus.value === 'error') clearCallbackDataFromUrl();
       return console.error('[redirectToCallbackType]', callbackError.value);
     }
     callbackStatus.value = 'loading';
@@ -293,9 +324,9 @@ export const useCallbackActionsStore = defineStore('callbackActions', () => {
     } catch (error) {
       callbackError.value = getCallbackActionErrorMessage(error);
       callbackStatus.value = 'error';
-      console.error('[redirectToCallbackType] action failure', error);
     } finally {
       callbackActionsExecuting.value = false;
+      updateResolvedCallbackStatus();
     }
   };
 
@@ -319,8 +350,7 @@ export const useCallbackActionsStore = defineStore('callbackActions', () => {
     }
     if (oldVal === 'loading') {
       removePreventClose();
-      // removing query string once actions are done so users can't refresh the page and go through the same actions
-      window.history.replaceState(null, '', window.location.pathname);
+      clearCallbackDataFromUrl();
     }
   });
 

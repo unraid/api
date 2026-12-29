@@ -36,6 +36,7 @@ const createTestData = <T extends Record<string, unknown>>(data: T): T => data a
 const activationCodeStoreMock = {
   activationCode: ref<{ code?: string; partner?: string; system?: string } | null>(null),
 };
+const apiStateFixture = vi.hoisted(() => ({ available: true }));
 
 const buildActivationCodeData = () => {
   const activationCode = activationCodeStoreMock.activationCode.value;
@@ -354,7 +355,7 @@ vi.mock('@vue/apollo-composable', async () => {
       load: vi.fn(),
       refetch: vi.fn(),
       onResult: vi.fn((callback) => {
-        callback({ data: {} });
+        if (apiStateFixture.available) callback({ data: {} });
       }),
       onError: vi.fn(),
     })),
@@ -389,6 +390,7 @@ describe('useServerStore', () => {
     console.error = vi.fn();
     console.warn = vi.fn();
     activationCodeStoreMock.activationCode.value = null;
+    apiStateFixture.available = true;
 
     setActivePinia(
       createTestingPinia({
@@ -918,41 +920,58 @@ describe('useServerStore', () => {
     expect(store.isOsVersionStable).toBe(false);
   });
 
-  it('should refresh server state', async () => {
-    const store = getStore();
-    const originalRefreshServerState = store.refreshServerState;
+  it('keeps polling when the update expiration has not changed', async () => {
+    apiStateFixture.available = false;
+    const store = useServerStore(createTestingPinia({ createSpy: vi.fn, stubActions: false }));
+    const stale = { registered: false, state: 'UNLEASHED', regExp: 12345678 };
+    store.setServer(stale as Server);
+    const json = vi
+      .fn()
+      .mockResolvedValueOnce(stale)
+      .mockResolvedValueOnce({ ...stale, regExp: 22345678 });
+    vi.mocked(WebguiState.get).mockReturnValue({ json } as unknown as ReturnType<
+      typeof WebguiState.get
+    >);
 
-    // Mock the WebguiState.get implementation
-    const mockServerData = {
-      registered: true,
-      state: 'TRIAL' as ServerState,
-      regExp: 12345678,
-    };
-    const jsonMock = vi.fn().mockResolvedValue(mockServerData);
+    expect(await store.refreshServerState({ maxAttempts: 2, intervalMs: 0 })).toBe(true);
+    expect(json).toHaveBeenCalledTimes(2);
+    expect(store.regExp).toBe(22345678);
+  });
 
-    vi.mocked(WebguiState.get).mockReturnValue({
-      json: jsonMock,
-    } as unknown as ReturnType<typeof WebguiState.get>);
+  it('waits for the actual keyfile and a usable license state', async () => {
+    apiStateFixture.available = false;
+    const store = useServerStore(createTestingPinia({ createSpy: vi.fn, stubActions: false }));
+    const stale = { registered: false, state: 'ENOKEYFILE2', regExp: 12345678, keyfile: '' };
+    store.setServer(stale as Server);
+    const json = vi
+      .fn()
+      .mockResolvedValueOnce(stale)
+      .mockResolvedValueOnce({ ...stale, state: 'UNLEASHED', keyfile: 'fixture-key' });
+    vi.mocked(WebguiState.get).mockReturnValue({ json } as unknown as ReturnType<
+      typeof WebguiState.get
+    >);
 
-    const setServerSpy = vi.spyOn(store, 'setServer');
+    expect(
+      await store.refreshServerState({ requireUsableKey: true, maxAttempts: 2, intervalMs: 0 })
+    ).toBe(true);
+    expect(json).toHaveBeenCalledTimes(2);
+    expect(store.state).toBe('UNLEASHED');
+  });
 
-    // Modify refreshServerState to avoid infinite timeouts in tests
-    // This simulates a successful state change on the first try
-    store.refreshServerState = async () => {
-      const response = await WebguiState.get().json();
+  it('returns a failed reconciliation when the keyfile is still absent', async () => {
+    apiStateFixture.available = false;
+    const store = useServerStore(createTestingPinia({ createSpy: vi.fn, stubActions: false }));
+    store.setServer({ state: 'UNLEASHED', keyfile: 'stale-keyfile' });
+    const json = vi.fn().mockResolvedValue({ registered: false, state: 'UNLEASHED' });
+    vi.mocked(WebguiState.get).mockReturnValue({ json } as unknown as ReturnType<
+      typeof WebguiState.get
+    >);
 
-      store.setServer(response as unknown as Server);
-
-      return true;
-    };
-
-    const result = await store.refreshServerState();
-
-    expect(result).toBe(true);
-    expect(jsonMock).toHaveBeenCalled();
-    expect(setServerSpy).toHaveBeenCalledWith(mockServerData);
-
-    store.refreshServerState = originalRefreshServerState;
+    expect(
+      await store.refreshServerState({ requireUsableKey: true, maxAttempts: 2, intervalMs: 0 })
+    ).toBe(false);
+    expect(json).toHaveBeenCalledTimes(2);
+    expect(store.refreshServerStateStatus).toBe('timeout');
   });
 
   it('should set update OS response', () => {

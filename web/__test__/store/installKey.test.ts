@@ -1,216 +1,101 @@
-/**
- * InstallKey store test coverage
- */
-
 import { createPinia, setActivePinia } from 'pinia';
 
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { ExternalKeyActions } from '@unraid/shared-callbacks';
+import type { MockInstance } from 'vitest';
 
 import { useInstallKeyStore } from '~/store/installKey';
 
-const mockGetFn = vi.fn();
-vi.mock('~/composables/services/webgui', () => ({
-  WebguiInstallKey: {
-    query: vi.fn(() => ({
-      get: mockGetFn,
-    })),
-  },
-}));
-
-const mockSetError = vi.fn();
+const setError = vi.hoisted(() => vi.fn());
 vi.mock('~/store/errors', () => ({
-  useErrorsStore: () => ({
-    setError: mockSetError,
-  }),
+  useErrorsStore: () => ({ setError }),
 }));
 
-vi.mock('@unraid/shared-callbacks', () => ({}));
-const createTestAction = (data: Partial<ExternalKeyActions>): ExternalKeyActions => {
-  return {
-    type: 'purchase',
-    keyUrl: '',
-    ...data,
-  };
+const action: ExternalKeyActions = {
+  type: 'recover',
+  keyUrl: 'https://keys.example.test/fixture/Lifetime.key',
 };
 
-describe('InstallKey Store', () => {
+const confirmed = () => Response.json({ status: 'success' });
+
+describe('InstallKey Store with the real WebGUI request client', () => {
   let store: ReturnType<typeof useInstallKeyStore>;
+  let fetch: MockInstance<typeof globalThis.fetch>;
 
   beforeEach(() => {
     setActivePinia(createPinia());
+    setError.mockReset();
     store = useInstallKeyStore();
-
+    fetch = vi.spyOn(globalThis, 'fetch');
     vi.spyOn(console, 'log').mockImplementation(() => {});
     vi.spyOn(console, 'error').mockImplementation(() => {});
-
-    vi.clearAllMocks();
   });
 
-  describe('State and Initialization', () => {
-    it('should initialize with default state', () => {
-      expect(store.keyInstallStatus).toBe('ready');
-      expect(store.keyActionType).toBeUndefined();
-      expect(store.keyType).toBeUndefined();
-      expect(store.keyUrl).toBeUndefined();
-    });
-  });
+  afterEach(() => vi.restoreAllMocks());
 
-  describe('Installing Keys', () => {
-    it('should fail when keyUrl is not provided', async () => {
-      await store.install(
-        createTestAction({
-          type: 'purchase',
-          keyUrl: undefined,
+  it('waits for the installer response before showing success', async () => {
+    let reply: ((response: Response) => void) | undefined;
+    fetch.mockImplementation(
+      () =>
+        new Promise<Response>((resolve) => {
+          reply = resolve;
         })
-      );
-
-      expect(store.keyInstallStatus).toBe('failed');
-      expect(console.error).toHaveBeenCalledWith('[install] no key to install');
-      expect(store.keyType).toBeUndefined();
-      expect(store.keyUrl).toBeUndefined();
-    });
-
-    it('should set status to installing when install is called', async () => {
-      mockGetFn.mockResolvedValueOnce({ success: true });
-
-      const promise = store.install(
-        createTestAction({
-          type: 'purchase',
-          keyUrl: 'https://example.com/license.key',
-        })
-      );
-
+    );
+    const installation = store.install(action);
+    try {
+      await Promise.resolve();
+      await Promise.resolve();
       expect(store.keyInstallStatus).toBe('installing');
-
-      await promise;
-    });
-
-    it('should handle successful install and update state', async () => {
-      mockGetFn.mockResolvedValueOnce({ success: true });
-      const action = createTestAction({
-        type: 'purchase',
-        keyUrl: 'https://example.com/license.key',
-      });
-
-      await store.install(action);
-
-      const { WebguiInstallKey } = await import('~/composables/services/webgui');
-
-      expect(WebguiInstallKey.query).toHaveBeenCalledWith({ url: action.keyUrl });
-      expect(mockGetFn).toHaveBeenCalled();
-      expect(store.keyInstallStatus).toBe('success');
-      expect(store.keyActionType).toBe('purchase');
-      expect(store.keyUrl).toBe('https://example.com/license.key');
-      expect(store.keyType).toBe('license');
-    });
-
-    it('should install trialStart keys using the same install flow', async () => {
-      mockGetFn.mockResolvedValueOnce({ success: true });
-      const action = createTestAction({
-        type: 'trialStart',
-        keyUrl: 'https://example.com/trial.key',
-      });
-
-      await store.install(action);
-
-      const { WebguiInstallKey } = await import('~/composables/services/webgui');
-
-      expect(WebguiInstallKey.query).toHaveBeenCalledWith({ url: action.keyUrl });
-      expect(mockGetFn).toHaveBeenCalled();
-      expect(store.keyInstallStatus).toBe('success');
-      expect(store.keyActionType).toBe('trialStart');
-      expect(store.keyUrl).toBe('https://example.com/trial.key');
-      expect(store.keyType).toBe('trial');
-    });
-
-    it('should extract key type from .key URL', async () => {
-      mockGetFn.mockResolvedValueOnce({ success: true });
-
-      await store.install(
-        createTestAction({
-          type: 'purchase',
-          keyUrl: 'https://example.com/license.key',
-        })
-      );
-
-      expect(store.keyType).toBe('license');
-    });
-
-    it('should extract key type from .unkey URL', async () => {
-      mockGetFn.mockResolvedValueOnce({ success: true });
-
-      await store.install(
-        createTestAction({
-          type: 'purchase',
-          keyUrl: 'https://example.com/premium.unkey',
-        })
-      );
-
-      expect(store.keyType).toBe('premium');
-    });
+    } finally {
+      reply?.(confirmed());
+      await installation;
+    }
+    expect(store.keyInstallStatus).toBe('success');
+    const requestUrl = new URL(String(fetch.mock.calls[0][0]), location.origin);
+    expect(requestUrl.pathname).toBe('/webGui/include/InstallKey.php');
+    expect(requestUrl.searchParams.get('url')).toBe(action.keyUrl);
+    expect(store.keyType).toBe('Lifetime');
   });
 
-  describe('Error Handling', () => {
-    it('should handle string errors during installation', async () => {
-      mockGetFn.mockRejectedValueOnce('error message');
+  it.each([
+    ['an installer failure with HTTP 200', () => Response.json({ status: 'error' })],
+    ['an empty success response', () => new Response(null, { status: 204 })],
+    [
+      'a signed-out WebGUI login page',
+      () =>
+        new Response('<html>Sign in</html>', {
+          headers: { 'content-type': 'text/html' },
+        }),
+    ],
+  ])('rejects %s', async (_name, response) => {
+    fetch.mockResolvedValueOnce(response());
 
-      await store.install(
-        createTestAction({
-          type: 'purchase',
-          keyUrl: 'https://example.com/license.key',
-        })
-      );
+    await store.install(action);
 
-      expect(store.keyInstallStatus).toBe('failed');
-      expect(mockSetError).toHaveBeenCalledWith({
-        heading: 'Failed to install key',
-        message: 'ERROR MESSAGE',
-        level: 'error',
-        ref: 'installKey',
-        type: 'installKey',
-      });
-    });
+    expect(store.keyInstallStatus).toBe('failed');
+    expect(setError).toHaveBeenCalledOnce();
+  });
 
-    it('should handle Error object during installation', async () => {
-      mockGetFn.mockRejectedValueOnce(new Error('Test error message'));
+  it('reports the HTTP failure without disclosing the license URL or response body', async () => {
+    fetch.mockResolvedValueOnce(Response.json({ error: action.keyUrl }, { status: 500 }));
 
-      await store.install(
-        createTestAction({
-          type: 'purchase',
-          keyUrl: 'https://example.com/license.key',
-        })
-      );
+    await store.install(action);
 
-      expect(store.keyInstallStatus).toBe('failed');
-      expect(mockSetError).toHaveBeenCalledWith({
-        heading: 'Failed to install key',
-        message: 'Test error message',
-        level: 'error',
-        ref: 'installKey',
-        type: 'installKey',
-      });
-    });
+    expect(store.keyInstallStatus).toBe('failed');
+    expect(setError).toHaveBeenCalledWith(
+      expect.objectContaining({ message: expect.stringContaining('500') })
+    );
+    expect(JSON.stringify(setError.mock.calls)).not.toContain(action.keyUrl);
+    expect(JSON.stringify(vi.mocked(console.error).mock.calls)).not.toContain(action.keyUrl);
+    expect(JSON.stringify(vi.mocked(console.log).mock.calls)).not.toContain(action.keyUrl);
+  });
 
-    it('should handle unknown error types during installation', async () => {
-      mockGetFn.mockRejectedValueOnce({ something: 'wrong' });
+  it('rejects a missing key URL before making a request', async () => {
+    const { keyUrl: _keyUrl, ...malformedAction } = action;
+    await store.install(malformedAction as ExternalKeyActions);
 
-      await store.install(
-        createTestAction({
-          type: 'purchase',
-          keyUrl: 'https://example.com/license.key',
-        })
-      );
-
-      expect(store.keyInstallStatus).toBe('failed');
-      expect(mockSetError).toHaveBeenCalledWith({
-        heading: 'Failed to install key',
-        message: 'Unknown error',
-        level: 'error',
-        ref: 'installKey',
-        type: 'installKey',
-      });
-    });
+    expect(store.keyInstallStatus).toBe('failed');
+    expect(fetch).not.toHaveBeenCalled();
   });
 });

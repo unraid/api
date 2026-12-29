@@ -22,7 +22,7 @@ const isSameOriginRequest = (url: string): boolean => {
   }
 };
 
-export const request = wretch()
+export const requestWithoutErrorReporting = wretch()
   .addon(formData)
   .addon(formUrl)
   .addon(queryString)
@@ -30,27 +30,28 @@ export const request = wretch()
   .defer((w, url) => {
     const token = globalThis.csrf_token;
     return token && isSameOriginRequest(url) ? w.headers({ 'x-csrf-token': token }) : w;
-  })
-  .resolve((response) => {
-    return response
-      .error('Error', (error) => {
-        const errorsStore = useErrorsStore();
-        errorsStore.setError({
-          heading: `WretchError ${error.status}`,
-          message: `${error.text} • ${error.url}`,
-          level: 'error',
-          ref: 'wretchError',
-          type: 'request',
-        });
-      })
-      .error('TypeError', (error) => {
-        const errorsStore = useErrorsStore();
-        errorsStore.setError({
-          heading: `WretchTypeError ${error.status}`,
-          message: `${error.text} • ${error.url}`,
-          level: 'error',
-          ref: 'wretchTypeError',
-          type: 'request',
-        });
-      });
   });
+
+export const request = requestWithoutErrorReporting.resolve((response) => {
+  return response
+    .error('Error', (error) => {
+      const errorsStore = useErrorsStore();
+      errorsStore.setError({
+        heading: `WretchError ${error.status}`,
+        message: `${error.text} • ${error.url}`,
+        level: 'error',
+        ref: 'wretchError',
+        type: 'request',
+      });
+    })
+    .error('TypeError', (error) => {
+      const errorsStore = useErrorsStore();
+      errorsStore.setError({
+        heading: `WretchTypeError ${error.status}`,
+        message: `${error.text} • ${error.url}`,
+        level: 'error',
+        ref: 'wretchTypeError',
+        type: 'request',
+      });
+    });
+});

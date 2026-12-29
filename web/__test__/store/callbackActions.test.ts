@@ -191,6 +191,7 @@ describe('Callback Actions Store', () => {
     mockSend = callbackMock.send;
     mockGenerateUrl = callbackMock.generateUrl;
     vi.clearAllMocks();
+    mockRefreshServerState.mockResolvedValue(true);
   });
 
   afterEach(() => {
@@ -209,8 +210,12 @@ describe('Callback Actions Store', () => {
 
   describe('Watcher Functionality', () => {
     it('should call saveCallbackData when watcher returns data', async () => {
+      const nonce = '1'.repeat(32);
+      localStorage.setItem('unraid-callback-nonce:' + nonce, String(Date.now() + 1000));
+      window.history.replaceState(null, '', '/Tools/Registration#data=fixture');
       const mockData: QueryPayloads = {
         type: 'forUpc',
+        nonce,
         actions: [
           {
             type: 'signIn',
@@ -229,13 +234,28 @@ describe('Callback Actions Store', () => {
       expect(store.callbackStatus).toBe('loading');
     });
 
-    it('should not call saveCallbackData when watcher returns null', async () => {
+    it('does not read or process a callback when the URL contains no callback data', () => {
       mockWatcher.mockReturnValue(null);
       store.watcher();
 
-      expect(mockWatcher).toHaveBeenCalled();
+      expect(mockWatcher).not.toHaveBeenCalled();
       expect(store.callbackData).toBeUndefined();
       expect(store.callbackStatus).toBe('ready');
+    });
+
+    it('reports an unreadable callback without keeping its data in the address bar', () => {
+      window.history.replaceState(null, '', '/Tools/Registration?tab=license#data=fixture');
+      mockWatcher.mockImplementationOnce(() => {
+        throw new Error('Unable to read the callback');
+      });
+
+      expect(() => store.watcher()).not.toThrow();
+      expect(store.callbackStatus).toBe('error');
+      expect(store.callbackError).toBe(
+        'The callback could not be read. Open the action from your server and try again.'
+      );
+      expect(location.search).toBe('?tab=license');
+      expect(location.hash).toBe('');
     });
   });
 
@@ -466,6 +486,21 @@ describe('Callback Actions Store', () => {
       expect(store.callbackStatus).toBe('ready');
       expect(store.$state.callbackError).toBe('Callback redirect type not present or incorrect');
     });
+
+    it('validates every action before starting a mixed callback', async () => {
+      const callback = {
+        type: 'forUpc',
+        sender: '/Main',
+        actions: [{ type: 'signOut' }, { type: 'recover' }],
+      } as QueryPayloads;
+
+      await store.saveCallbackData(callback);
+
+      expect(store.callbackStatus).toBe('error');
+      expect(store.callbackError).toBe('The callback is missing the key URL');
+      expect(mockInstall).not.toHaveBeenCalled();
+      expect(vi.mocked(useAccountStore)().setQueueConnectSignOut).not.toHaveBeenCalled();
+    });
   });
 
   describe('Callback Actions Handling', () => {
@@ -503,8 +538,10 @@ describe('Callback Actions Store', () => {
 
       expect(mockRefreshServerState).toHaveBeenCalledTimes(1);
       expect(mockRefreshServerState).toHaveBeenCalledWith({
-        poll: false,
+        poll: true,
         delayMs: keyActionRefreshDelayMs,
+        requireUsableKey: true,
+        maxAttempts: 20,
       });
     });
 
@@ -710,8 +747,10 @@ describe('Callback Actions Store', () => {
       expect(vi.mocked(useAccountStore)().setAccountAction).not.toHaveBeenCalled();
       expect(vi.mocked(useUpdateOsActionsStore)().setUpdateOsAction).not.toHaveBeenCalled();
       expect(mockRefreshServerState).toHaveBeenCalledWith({
-        poll: false,
+        poll: true,
         delayMs: keyActionRefreshDelayMs,
+        requireUsableKey: true,
+        maxAttempts: 20,
       });
       expect(store.callbackStatus).toBe('success');
     });
@@ -732,8 +771,10 @@ describe('Callback Actions Store', () => {
 
       expect(mockInstall).toHaveBeenCalledWith(mockData.actions[0]);
       expect(mockRefreshServerState).toHaveBeenCalledWith({
-        poll: false,
+        poll: true,
         delayMs: keyActionRefreshDelayMs,
+        requireUsableKey: true,
+        maxAttempts: 20,
       });
       expect(store.callbackStatus).toBe('success');
     });
@@ -754,8 +795,10 @@ describe('Callback Actions Store', () => {
 
       expect(mockInstall).toHaveBeenCalledWith(mockData.actions[0]);
       expect(mockRefreshServerState).toHaveBeenCalledWith({
-        poll: false,
+        poll: true,
         delayMs: keyActionRefreshDelayMs,
+        requireUsableKey: true,
+        maxAttempts: 20,
       });
       expect(store.callbackStatus).toBe('success');
     });
@@ -776,8 +819,10 @@ describe('Callback Actions Store', () => {
 
       expect(mockInstall).toHaveBeenCalledWith(mockData.actions[0]);
       expect(mockRefreshServerState).toHaveBeenCalledWith({
-        poll: false,
+        poll: true,
         delayMs: keyActionRefreshDelayMs,
+        requireUsableKey: true,
+        maxAttempts: 20,
       });
       expect(store.callbackStatus).toBe('success');
     });
@@ -799,8 +844,10 @@ describe('Callback Actions Store', () => {
       await store.saveCallbackData(mockData);
 
       expect(mockRefreshServerState).toHaveBeenCalledWith({
-        poll: false,
+        poll: true,
         delayMs: keyActionRefreshDelayMs,
+        requireUsableKey: true,
+        maxAttempts: 20,
       });
       expect(store.callbackStatus).toBe('success');
       expect(store.callbackCallsCompleted).toBe(true);
@@ -870,7 +917,7 @@ describe('Callback Actions Store', () => {
       expect(store.callbackError).toBe('Unknown callback action error');
     });
 
-    it('does not wait for key callback refresh reconciliation before succeeding', async () => {
+    it('waits for key registration to reconcile before reporting success', async () => {
       let resolveRefresh: ((value: boolean) => void) | undefined;
       const pendingRefresh = new Promise<boolean>((resolve) => {
         resolveRefresh = resolve;
@@ -888,21 +935,38 @@ describe('Callback Actions Store', () => {
         sender: 'test',
       };
 
-      await store.saveCallbackData(mockData);
+      const callback = store.saveCallbackData(mockData);
+
+      await vi.waitFor(() => expect(mockRefreshServerState).toHaveBeenCalled());
 
       expect(mockRefreshServerState).toHaveBeenCalledWith({
-        poll: false,
+        poll: true,
         delayMs: keyActionRefreshDelayMs,
+        requireUsableKey: true,
+        maxAttempts: 20,
       });
-      expect(store.callbackStatus).toBe('success');
+      expect(store.callbackStatus).toBe('loading');
       expect(store.callbackCallsCompleted).toBe(false);
 
       resolveRefresh?.(true);
-      await nextTick();
-      await pendingRefresh;
-      await nextTick();
+      await callback;
 
+      expect(store.callbackStatus).toBe('success');
       expect(store.callbackCallsCompleted).toBe(true);
+    });
+
+    it('reports when the installer responds but registration never becomes usable', async () => {
+      mockRefreshServerState.mockResolvedValueOnce(false);
+
+      await store.saveCallbackData({
+        type: 'forUpc',
+        sender: 'test',
+        actions: [{ type: 'recover', keyUrl: 'fixture.key' }],
+      });
+
+      expect(store.callbackStatus).toBe('error');
+      expect(store.callbackCallsCompleted).toBe(true);
+      expect(store.callbackError).toMatch(/confirm.*registration/i);
     });
 
     it('does not wait for account callback refresh reconciliation before succeeding', async () => {
@@ -960,8 +1024,10 @@ describe('Callback Actions Store', () => {
       await store.saveCallbackData(mockData);
 
       expect(mockRefreshServerState).toHaveBeenCalledWith({
-        poll: false,
+        poll: true,
         delayMs: keyActionRefreshDelayMs,
+        requireUsableKey: true,
+        maxAttempts: 20,
       });
       expect(store.callbackStatus).toBe('loading');
 
@@ -1004,13 +1070,11 @@ describe('Callback Actions Store', () => {
 
   describe('Status Management', () => {
     beforeEach(() => {
-      // Mock window.history
-      vi.spyOn(window.history, 'replaceState').mockImplementation(() => {});
-      vi.spyOn(window, 'location', 'get').mockReturnValue({
-        ...window.location,
-        pathname: '/test-path',
-      });
+      window.history.replaceState(null, '', '/test-path?tab=license#data=fixture');
+      vi.spyOn(window.history, 'replaceState');
     });
+
+    afterEach(() => vi.mocked(window.history.replaceState).mockRestore());
 
     it('should handle status changes correctly', async () => {
       store.setCallbackStatus('loading');
@@ -1022,7 +1086,7 @@ describe('Callback Actions Store', () => {
       await nextTick();
 
       expect(preventClose.removePreventClose).toHaveBeenCalled();
-      expect(window.history.replaceState).toHaveBeenCalledWith(null, '', '/test-path');
+      expect(window.history.replaceState).toHaveBeenCalledWith(null, '', '/test-path?tab=license');
     });
 
     it('should handle multiple status transitions', async () => {

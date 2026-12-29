@@ -1289,12 +1289,14 @@ export const useServerStore = defineStore('server', () => {
     attempt?: number;
     maxAttempts?: number;
     intervalMs?: number;
+    requireUsableKey?: boolean;
   }): Promise<boolean> => {
     const poll = options?.poll ?? true;
     const delayMs = options?.delayMs ?? 0;
     const attempt = options?.attempt ?? 0;
     const maxAttempts = options?.maxAttempts ?? refreshLimit;
     const intervalMs = options?.intervalMs ?? refreshTimeout;
+    const requireUsableKey = options?.requireUsableKey ?? false;
 
     // If we've reached the refresh limit, stop refreshing
     if (attempt >= maxAttempts) {
@@ -1318,11 +1320,16 @@ export const useServerStore = defineStore('server', () => {
     const response = fromApi ? await refetchServerState() : await phpServerStateRefresh();
     if (!response) {
       if (poll) {
-        setTimeout(() => {
-          void refreshServerState({ poll, attempt: attempt + 1, maxAttempts, intervalMs });
-        }, intervalMs);
-        return false;
+        await new Promise((resolve) => setTimeout(resolve, intervalMs));
+        return refreshServerState({
+          poll,
+          attempt: attempt + 1,
+          maxAttempts,
+          intervalMs,
+          requireUsableKey,
+        });
       }
+      refreshServerStateStatus.value = 'timeout';
       return false;
     }
 
@@ -1331,40 +1338,49 @@ export const useServerStore = defineStore('server', () => {
       newRegistered: boolean;
       newState: ServerState | ServerState | null;
       newRegExp: number | null;
+      keyfilePresent: boolean;
     } = {
       newRegistered: false,
       newState: null,
       newRegExp: null,
+      keyfilePresent: false,
     };
     if ('data' in response) {
       output.newRegistered = Boolean(response.data.owner && response.data.owner.username !== 'root');
-      output.newState = response.data.vars?.regState ?? null;
+      output.newState = response.data.registration?.state ?? response.data.vars?.regState ?? null;
       output.newRegExp = Number(response.data.registration?.updateExpiration ?? 0);
+      output.keyfilePresent = Boolean(response.data.registration?.keyFile?.contents);
     } else {
       output.newRegistered = Boolean(response.registered);
       output.newState = response.state;
       output.newRegExp = Number(response.regExp ?? 0);
+      output.keyfilePresent = Boolean(response.keyfile);
     }
     // Compare the new values to the old values
     const registrationStatusChanged = output.newRegistered !== oldRegistered;
     const stateChanged = output.newState !== oldState;
-    const regExpChanged = output.newRegExp ?? 0 > oldRegExp;
+    const regExpChanged = (output.newRegExp ?? 0) > oldRegExp;
+    const hasUsableKey =
+      output.keyfilePresent &&
+      ['BASIC', 'PLUS', 'PRO', 'STARTER', 'UNLEASHED', 'LIFETIME', 'TRIAL'].includes(
+        output.newState ?? ''
+      );
 
     // If the registration status or state changed, stop refreshing
-    if (registrationStatusChanged || stateChanged || regExpChanged) {
+    if (requireUsableKey ? hasUsableKey : registrationStatusChanged || stateChanged || regExpChanged) {
       refreshServerStateStatus.value = 'done';
       return true;
     }
 
     // If we're not polling, we're done
     if (!poll) {
-      refreshServerStateStatus.value = 'done';
-      return true;
+      refreshServerStateStatus.value = requireUsableKey ? 'timeout' : 'done';
+      return !requireUsableKey;
     }
 
     // If we haven't reached the refresh limit, try again
     await new Promise((resolve) => setTimeout(resolve, intervalMs));
-    return refreshServerState({ poll, attempt: attempt + 1, maxAttempts, intervalMs });
+    return refreshServerState({ poll, attempt: attempt + 1, maxAttempts, intervalMs, requireUsableKey });
   };
 
   const filteredKeyActions = (

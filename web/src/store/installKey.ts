@@ -26,7 +26,6 @@ export const useInstallKeyStore = defineStore('installKey', () => {
   });
 
   const install = async (action: ExternalKeyActions) => {
-    console.log('[installKey.install]', action);
     keyInstallStatus.value = 'installing';
     keyAction.value = action;
 
@@ -36,22 +35,28 @@ export const useInstallKeyStore = defineStore('installKey', () => {
     }
 
     try {
-      const installResponse = await WebguiInstallKey.query({ url: keyUrl.value }).get();
-      console.log('[install] WebguiInstallKey installResponse', installResponse);
+      const response: unknown = await WebguiInstallKey.query({ url: keyUrl.value }).get().json();
+      if (
+        !response ||
+        typeof response !== 'object' ||
+        !('status' in response) ||
+        response.status !== 'success'
+      ) {
+        throw new Error('The WebGUI did not confirm the installation');
+      }
 
       keyInstallStatus.value = 'success';
     } catch (error) {
-      console.error('[install] WebguiInstallKey error', error);
-      let errorMessage = 'Unknown error';
-      if (typeof error === 'string') {
-        errorMessage = error.toUpperCase();
-      } else if (error instanceof Error) {
-        errorMessage = error.message;
-      }
+      const status =
+        error && typeof error === 'object' && 'status' in error && typeof error.status === 'number'
+          ? error.status
+          : null;
       keyInstallStatus.value = 'failed';
       errorsStore.setError({
         heading: 'Failed to install key',
-        message: errorMessage,
+        message: status
+          ? `The WebGUI returned HTTP ${status}.`
+          : 'The WebGUI did not confirm the installation.',
         level: 'error',
         ref: 'installKey',
         type: 'installKey',

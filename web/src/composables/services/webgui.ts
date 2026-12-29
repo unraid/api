@@ -2,7 +2,7 @@ import { OS_RELEASES } from '~/helpers/urls';
 
 import type { ServerUpdateOsResponse } from '~/types/server';
 
-import { request } from '~/composables/services/request';
+import { request, requestWithoutErrorReporting } from '~/composables/services/request';
 
 /**
  * @name WebguiInstallKey
@@ -10,7 +10,7 @@ import { request } from '~/composables/services/request';
  * @type GET - data should be passed using wretch's `.query({ url: String })`
  * @param {string} url - URL of license key
  */
-export const WebguiInstallKey = request.url('/webGui/include/InstallKey.php');
+export const WebguiInstallKey = requestWithoutErrorReporting.url('/webGui/include/InstallKey.php');
 /**
  * @type POST
  * @dataType - `formUrl(Object)` https://github.com/elbywan/wretch#formurlinput-object--string

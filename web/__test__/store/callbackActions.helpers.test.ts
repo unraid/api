@@ -133,18 +133,24 @@ describe('callbackActions.helpers', () => {
   });
 
   describe('getRefreshServerStateOptions', () => {
-    it('does a delayed one-shot refresh for key callbacks', () => {
+    it('does a bounded polling refresh for key callbacks', () => {
       expect(getRefreshServerStateOptions([keyAction()])).toEqual({
-        poll: false,
+        poll: true,
         delayMs: keyActionRefreshDelayMs,
+        requireUsableKey: true,
+        maxAttempts: 20,
       });
       expect(getRefreshServerStateOptions([keyAction('replace')])).toEqual({
-        poll: false,
+        poll: true,
         delayMs: keyActionRefreshDelayMs,
+        requireUsableKey: true,
+        maxAttempts: 20,
       });
       expect(getRefreshServerStateOptions([keyAction(), signInAction()])).toEqual({
-        poll: false,
+        poll: true,
         delayMs: keyActionRefreshDelayMs,
+        requireUsableKey: true,
+        maxAttempts: 20,
       });
     });
 
@@ -152,8 +158,10 @@ describe('callbackActions.helpers', () => {
       expect(getRefreshServerStateOptions([signInAction()])).toEqual({ poll: false });
       expect(getRefreshServerStateOptions([signInAction(), updateOsAction()])).toEqual({ poll: false });
       expect(getRefreshServerStateOptions([keyAction(), updateOsAction()])).toEqual({
-        poll: false,
+        poll: true,
         delayMs: keyActionRefreshDelayMs,
+        requireUsableKey: true,
+        maxAttempts: 20,
       });
     });
 
