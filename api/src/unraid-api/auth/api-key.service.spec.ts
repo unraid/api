@@ -463,6 +463,60 @@ describe('ApiKeyService', () => {
         });
     });
 
+    describe('setRole', () => {
+        beforeEach(async () => {
+            vi.spyOn(apiKeyService, 'loadAllFromDisk').mockResolvedValue([mockApiKey]);
+            await apiKeyService.onModuleInit();
+        });
+
+        it('reads the key after an earlier update commits', async () => {
+            const writeStarted = Promise.withResolvers<void>();
+            const finishWrite = Promise.withResolvers<void>();
+            vi.mocked(writeFile).mockImplementationOnce(() => {
+                writeStarted.resolve();
+                return finishWrite.promise;
+            });
+
+            const update = apiKeyService.update({
+                id: mockApiKey.id,
+                name: 'Updated key',
+                roles: [Role.VIEWER],
+            });
+            await writeStarted.promise;
+
+            const add = apiKeyService.setRole(mockApiKey.id, Role.CONNECT, true);
+            finishWrite.resolve();
+
+            await update;
+            await expect(add).resolves.toBe(true);
+            expect(await apiKeyService.findById(mockApiKey.id)).toMatchObject({
+                name: 'Updated key',
+                roles: [Role.VIEWER, Role.CONNECT],
+            });
+            const [, contents] = vi.mocked(writeFile).mock.calls[1];
+            expect(JSON.parse(String(contents))).toMatchObject({
+                name: 'Updated key',
+                roles: [Role.VIEWER, Role.CONNECT],
+            });
+        });
+
+        it.each([
+            { role: Role.VIEWER, present: true },
+            { role: Role.GUEST, present: false },
+        ])(
+            'keeps the saved roles when setting $role presence to $present fails',
+            async ({ role, present }) => {
+                vi.mocked(writeFile).mockRejectedValueOnce(new Error('Write failed'));
+
+                await expect(apiKeyService.setRole(mockApiKey.id, role, present)).rejects.toThrow(
+                    'Write failed'
+                );
+
+                expect(apiKeyService.findByKey(mockApiKey.key)?.roles).toEqual([Role.GUEST]);
+            }
+        );
+    });
+
     describe('update', () => {
         let updateMockApiKey: ApiKey;
 

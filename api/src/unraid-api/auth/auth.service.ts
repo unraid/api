@@ -257,19 +257,12 @@ export class AuthService {
             throw new UnauthorizedException('API key ID and role are required');
         }
 
-        const apiKey = await this.apiKeyService.findById(apiKeyId);
-
-        if (!apiKey) {
-            throw new UnauthorizedException('API key not found');
-        }
-
         try {
-            if (!apiKey.roles) {
-                apiKey.roles = [];
+            const saved = await this.apiKeyService.setRole(apiKeyId, role, true);
+            if (saved === null) {
+                throw new UnauthorizedException('API key not found');
             }
-            if (!apiKey.roles.includes(role)) {
-                apiKey.roles.push(role);
-                await this.apiKeyService.saveApiKey(apiKey);
+            if (saved) {
                 await this.authzService.addRoleForUser(apiKeyId, role);
             }
 
@@ -284,18 +277,11 @@ export class AuthService {
             throw new UnauthorizedException('API key ID and role are required');
         }
 
-        const apiKey = await this.apiKeyService.findById(apiKeyId);
-
-        if (!apiKey) {
-            throw new UnauthorizedException('API key not found');
-        }
-
         try {
-            if (!apiKey.roles) {
-                apiKey.roles = [];
+            const saved = await this.apiKeyService.setRole(apiKeyId, role, false);
+            if (saved === null) {
+                throw new UnauthorizedException('API key not found');
             }
-            apiKey.roles = apiKey.roles.filter((r) => r !== role);
-            await this.apiKeyService.saveApiKey(apiKey);
             await this.authzService.deleteRoleForUser(apiKeyId, role);
 
             return true;

@@ -312,6 +312,26 @@ export class ApiKeyService implements OnModuleInit {
         return this.enqueueStorageOperation(() => this.persistApiKey(apiKey));
     }
 
+    public async setRole(id: string, role: Role, present: boolean): Promise<boolean | null> {
+        return this.enqueueStorageOperation(async () => {
+            const apiKey = await this.findById(id);
+            if (!apiKey) {
+                return null;
+            }
+
+            const currentRoles = apiKey.roles ?? [];
+            if (present && currentRoles.includes(role)) {
+                return false;
+            }
+
+            const roles = present
+                ? [...currentRoles, role]
+                : currentRoles.filter((item) => item !== role);
+            await this.persistApiKey({ ...apiKey, roles });
+            return true;
+        });
+    }
+
     private async persistApiKey(apiKey: ApiKey): Promise<void> {
         try {
             const validatedApiKey = await validateObject(ApiKey, apiKey);
