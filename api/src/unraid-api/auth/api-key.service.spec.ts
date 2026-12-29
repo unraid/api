@@ -3,6 +3,7 @@ import { readdir, readFile, unlink, writeFile } from 'fs/promises';
 import { join } from 'path';
 
 import { AuthAction, Resource, Role } from '@unraid/shared/graphql.model.js';
+import { watch } from 'chokidar';
 import { ensureDir, ensureDirSync } from 'fs-extra';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -30,6 +31,10 @@ vi.mock('fs/promises', async () => ({
     unlink: vi.fn(),
 }));
 
+vi.mock('chokidar', () => ({
+    watch: vi.fn(),
+}));
+
 vi.mock('fs-extra', () => ({
     ensureDir: vi.fn(),
     ensureDirSync: vi.fn(),
@@ -37,6 +42,8 @@ vi.mock('fs-extra', () => ({
 
 describe('ApiKeyService', () => {
     let apiKeyService: ApiKeyService;
+    const watchOn =
+        vi.fn<(_event: string, callback: (event: string, path: string) => Promise<void>) => void>();
     let mockLogger: {
         log: ReturnType<typeof vi.fn>;
         error: ReturnType<typeof vi.fn>;
@@ -80,6 +87,8 @@ describe('ApiKeyService', () => {
         vi.spyOn(Logger.prototype, 'warn').mockImplementation(mockLogger.warn);
         vi.spyOn(Logger.prototype, 'debug').mockImplementation(mockLogger.debug);
         vi.spyOn(Logger.prototype, 'verbose').mockImplementation(mockLogger.verbose);
+
+        vi.mocked(watch).mockReturnValue({ on: watchOn } as unknown as ReturnType<typeof watch>);
 
         // Mock the paths getter
         vi.mocked(getters.paths).mockReturnValue({
@@ -142,7 +151,6 @@ describe('ApiKeyService', () => {
 
     describe('create', () => {
         it('should create ApiKey with generated key', async () => {
-            const saveSpy = vi.spyOn(apiKeyService, 'saveApiKey').mockResolvedValue();
             const { id, description, roles } = mockApiKey;
             const name = 'Test API Key';
 
@@ -159,12 +167,11 @@ describe('ApiKeyService', () => {
             expect(typeof result.key).toBe('string');
             expect(result.key.length).toBeGreaterThan(0);
 
-            expect(saveSpy).toHaveBeenCalledWith(result);
+            expect(writeFile).toHaveBeenCalledOnce();
+            expect(await apiKeyService.findAll()).toEqual([result]);
         });
 
         it('should validate input parameters', async () => {
-            const saveSpy = vi.spyOn(apiKeyService, 'saveApiKey');
-
             await expect(
                 apiKeyService.create({ name: '', description: 'desc', roles: [Role.GUEST] })
             ).rejects.toThrow(
@@ -183,12 +190,11 @@ describe('ApiKeyService', () => {
                 })
             ).rejects.toThrow('Invalid role specified');
 
-            expect(saveSpy).not.toHaveBeenCalled();
+            expect(writeFile).not.toHaveBeenCalled();
         });
 
         it('keeps an existing key unchanged when creation is restricted to new keys', async () => {
             vi.spyOn(apiKeyService, 'findByField').mockReturnValue(mockApiKey);
-            const save = vi.spyOn(apiKeyService, 'saveApiKey');
 
             await expect(
                 apiKeyService.create({
@@ -199,7 +205,72 @@ describe('ApiKeyService', () => {
             ).rejects.toThrow('An API key with that name already exists');
 
             expect(apiKeyService.findByField).toHaveBeenCalledWith('name', mockApiKey.name);
-            expect(save).not.toHaveBeenCalled();
+            expect(writeFile).not.toHaveBeenCalled();
+        });
+
+        it('persists only one of two concurrent creates with the same trimmed name', async () => {
+            const input = { name: 'Test key', roles: [Role.GUEST], allowExisting: false };
+            const writeStarted = Promise.withResolvers<void>();
+            const finishWrite = Promise.withResolvers<void>();
+            vi.mocked(writeFile).mockImplementationOnce(() => {
+                writeStarted.resolve();
+                return finishWrite.promise;
+            });
+
+            const first = apiKeyService.create(input);
+            await writeStarted.promise;
+            const duplicate = expect(
+                apiKeyService.create({ ...input, name: ' Test key ' })
+            ).rejects.toThrow('An API key with that name already exists');
+            finishWrite.resolve();
+
+            const saved = await first;
+            await duplicate;
+            expect(writeFile).toHaveBeenCalledOnce();
+            expect(await apiKeyService.findAll()).toEqual([saved]);
+        });
+
+        it('allows another create with the same name after a failed write', async () => {
+            const input = { name: 'Test key', roles: [Role.GUEST], allowExisting: false };
+            vi.mocked(writeFile).mockRejectedValueOnce(new Error('Write failed'));
+
+            const first = expect(apiKeyService.create(input)).rejects.toThrow('Write failed');
+            const retry = apiKeyService.create(input);
+
+            await first;
+            const saved = await retry;
+            expect(writeFile).toHaveBeenCalledTimes(2);
+            expect(await apiKeyService.findAll()).toEqual([saved]);
+        });
+    });
+
+    describe('watcher', () => {
+        it('keeps existing keys visible while a reload finishes before a create', async () => {
+            const reloadStarted = Promise.withResolvers<void>();
+            const finishReload = Promise.withResolvers<ApiKey[]>();
+            vi.spyOn(apiKeyService, 'loadAllFromDisk')
+                .mockResolvedValueOnce([mockApiKey])
+                .mockImplementationOnce(() => {
+                    reloadStarted.resolve();
+                    return finishReload.promise;
+                });
+            await apiKeyService.onModuleInit();
+
+            const reload = watchOn.mock.calls[0][1]('change', 'key.json');
+            await reloadStarted.promise;
+            expect(apiKeyService.findByKey(mockApiKey.key)).toEqual(mockApiKey);
+            const duplicate = expect(
+                apiKeyService.create({
+                    name: mockApiKey.name,
+                    roles: [Role.GUEST],
+                    allowExisting: false,
+                })
+            ).rejects.toThrow('An API key with that name already exists');
+            finishReload.resolve([mockApiKey]);
+
+            await reload;
+            await duplicate;
+            expect(writeFile).not.toHaveBeenCalled();
         });
     });
 
@@ -415,7 +486,6 @@ describe('ApiKeyService', () => {
             // Initialize the memoryApiKeys with the test data
             // The loadAllFromDisk mock will be called by onModuleInit
             vi.spyOn(apiKeyService, 'loadAllFromDisk').mockResolvedValue([{ ...updateMockApiKey }]);
-            vi.spyOn(apiKeyService, 'saveApiKey').mockResolvedValue();
             await apiKeyService.onModuleInit();
         });
 
@@ -432,7 +502,8 @@ describe('ApiKeyService', () => {
             expect(result.description).toBe(updatedDescription);
             expect(result.roles).toEqual(updateMockApiKey.roles);
             expect(result.permissions).toEqual(updateMockApiKey.permissions);
-            expect(apiKeyService.saveApiKey).toHaveBeenCalledWith(result);
+            expect(writeFile).toHaveBeenCalledOnce();
+            expect(await apiKeyService.findById(updateMockApiKey.id)).toEqual(result);
         });
 
         it('should update roles', async () => {
@@ -447,7 +518,8 @@ describe('ApiKeyService', () => {
             expect(result.name).toBe(updateMockApiKey.name);
             expect(result.description).toBe(updateMockApiKey.description);
             expect(result.permissions).toEqual(updateMockApiKey.permissions);
-            expect(apiKeyService.saveApiKey).toHaveBeenCalledWith(result);
+            expect(writeFile).toHaveBeenCalledOnce();
+            expect(await apiKeyService.findById(updateMockApiKey.id)).toEqual(result);
         });
 
         it('should update permissions', async () => {
@@ -467,7 +539,8 @@ describe('ApiKeyService', () => {
             expect(result.name).toBe(updateMockApiKey.name);
             expect(result.description).toBe(updateMockApiKey.description);
             expect(result.roles).toEqual(updateMockApiKey.roles);
-            expect(apiKeyService.saveApiKey).toHaveBeenCalledWith(result);
+            expect(writeFile).toHaveBeenCalledOnce();
+            expect(await apiKeyService.findById(updateMockApiKey.id)).toEqual(result);
         });
 
         it('should throw error when API key not found', async () => {

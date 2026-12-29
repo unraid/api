@@ -26,6 +26,7 @@ export class ApiKeyService implements OnModuleInit {
     private readonly logger = new Logger(ApiKeyService.name);
     protected readonly basePath: string;
     protected memoryApiKeys: Array<ApiKey> = [];
+    private storageQueue: Promise<void> = Promise.resolve();
     private static readonly validRoles: Set<Role> = new Set(Object.values(Role));
 
     constructor() {
@@ -62,11 +63,25 @@ export class ApiKeyService implements OnModuleInit {
         return this.memoryApiKeys;
     }
 
+    private enqueueStorageOperation<T>(operation: () => Promise<T>): Promise<T> {
+        const result = this.storageQueue.then(operation);
+        this.storageQueue = result.then(
+            () => undefined,
+            () => undefined
+        );
+        return result;
+    }
+
     private setupWatch() {
-        watch(this.basePath, { ignoreInitial: false }).on('all', async (path) => {
+        watch(this.basePath, { ignoreInitial: false }).on('all', async (_event, path) => {
             this.logger.debug(`API key changed: ${path}`);
-            this.memoryApiKeys = [];
-            this.memoryApiKeys = await this.loadAllFromDisk();
+            try {
+                await this.enqueueStorageOperation(async () => {
+                    this.memoryApiKeys = await this.loadAllFromDisk();
+                });
+            } catch (error) {
+                this.logger.error('Failed to reload API keys', error);
+            }
         });
     }
 
@@ -161,29 +176,31 @@ export class ApiKeyService implements OnModuleInit {
             throw new GraphQLError('Invalid role specified');
         }
 
-        const existingKey = this.findByField('name', sanitizedName);
-        if (existingKey && !allowExisting) {
-            throw new GraphQLError('An API key with that name already exists');
-        }
-        if (!overwrite && existingKey) {
-            return existingKey;
-        }
-        const apiKey: Partial<ApiKey> = {
-            id: uuidv4(),
-            key: this.generateApiKey(),
-            name: sanitizedName,
-            ...(existingKey ?? {}),
-        };
+        return this.enqueueStorageOperation(async () => {
+            const existingKey = this.findByField('name', sanitizedName);
+            if (existingKey && !allowExisting) {
+                throw new GraphQLError('An API key with that name already exists');
+            }
+            if (!overwrite && existingKey) {
+                return existingKey;
+            }
+            const apiKey: Partial<ApiKey> = {
+                id: uuidv4(),
+                key: this.generateApiKey(),
+                name: sanitizedName,
+                ...(existingKey ?? {}),
+            };
 
-        apiKey.description = description;
-        apiKey.roles = roles ?? [];
-        apiKey.permissions = permissions ?? [];
-        // Update createdAt date
-        apiKey.createdAt = new Date().toISOString();
+            apiKey.description = description;
+            apiKey.roles = roles ?? [];
+            apiKey.permissions = permissions ?? [];
+            // Update createdAt date
+            apiKey.createdAt = new Date().toISOString();
 
-        await this.saveApiKey(apiKey as ApiKey);
+            await this.persistApiKey(apiKey as ApiKey);
 
-        return apiKey as ApiKey;
+            return apiKey as ApiKey;
+        });
     }
 
     async loadAllFromDisk(): Promise<ApiKey[]> {
@@ -292,6 +309,10 @@ export class ApiKeyService implements OnModuleInit {
     }
 
     public async saveApiKey(apiKey: ApiKey): Promise<void> {
+        return this.enqueueStorageOperation(() => this.persistApiKey(apiKey));
+    }
+
+    private async persistApiKey(apiKey: ApiKey): Promise<void> {
         try {
             const validatedApiKey = await validateObject(ApiKey, apiKey);
             if (!validatedApiKey.permissions?.length && !validatedApiKey.roles?.length) {
@@ -309,6 +330,13 @@ export class ApiKeyService implements OnModuleInit {
                 resolveFileInDirectory(this.basePath, `${validatedApiKey.id}.json`),
                 JSON.stringify(sortedApiKey, null, 2)
             );
+
+            const existingIndex = this.memoryApiKeys.findIndex((key) => key.id === validatedApiKey.id);
+            if (existingIndex === -1) {
+                this.memoryApiKeys.push(validatedApiKey);
+            } else {
+                this.memoryApiKeys[existingIndex] = validatedApiKey;
+            }
         } catch (error: unknown) {
             if (error instanceof ValidationError) {
                 this.logApiKeyValidationError(apiKey.id, error);
@@ -340,28 +368,30 @@ export class ApiKeyService implements OnModuleInit {
      * @throws Array<Error> if errors occur during the file deletion.
      */
     public async deleteApiKeys(ids: string[]): Promise<void> {
-        const keyFiles = ids.map((id) => ({
-            id,
-            path: resolveFileInDirectory(this.basePath, `${id}.json`),
-        }));
+        return this.enqueueStorageOperation(async () => {
+            const keyFiles = ids.map((id) => ({
+                id,
+                path: resolveFileInDirectory(this.basePath, `${id}.json`),
+            }));
 
-        // First verify all keys exist
-        const missingKeys = ids.filter((id) => !this.findByField('id', id));
-        if (missingKeys.length > 0) {
-            throw new Error(`API keys not found: ${missingKeys.join(', ')}`);
-        }
+            // First verify all keys exist
+            const missingKeys = ids.filter((id) => !this.findByField('id', id));
+            if (missingKeys.length > 0) {
+                throw new Error(`API keys not found: ${missingKeys.join(', ')}`);
+            }
 
-        // Delete all files in parallel
-        const { errors, data: deletedIds } = await batchProcess(keyFiles, async ({ id, path }) => {
-            await unlink(path);
-            return id;
+            // Delete all files in parallel
+            const { errors, data: deletedIds } = await batchProcess(keyFiles, async ({ id, path }) => {
+                await unlink(path);
+                return id;
+            });
+
+            const deletedSet = new Set(deletedIds);
+            this.memoryApiKeys = this.memoryApiKeys.filter((key) => !deletedSet.has(key.id));
+            if (errors.length > 0) {
+                throw errors;
+            }
         });
-
-        const deletedSet = new Set(deletedIds);
-        this.memoryApiKeys = this.memoryApiKeys.filter((key) => !deletedSet.has(key.id));
-        if (errors.length > 0) {
-            throw errors;
-        }
     }
 
     async update({
@@ -377,29 +407,32 @@ export class ApiKeyService implements OnModuleInit {
         roles?: Role[];
         permissions?: Permission[] | AddPermissionInput[];
     }): Promise<ApiKey> {
-        const apiKey = await this.findById(id);
-        if (!apiKey) {
-            throw new GraphQLError('API key not found');
-        }
-        if (name) {
-            apiKey.name = this.sanitizeName(name.trim());
-        }
-        if (description !== undefined) {
-            apiKey.description = description;
-        }
-        if (roles !== undefined) {
-            // Handle both empty array (to clear roles) and populated array
-            if (roles.some((role) => !ApiKeyService.validRoles.has(role))) {
-                throw new GraphQLError('Invalid role specified');
+        return this.enqueueStorageOperation(async () => {
+            const existingKey = await this.findById(id);
+            if (!existingKey) {
+                throw new GraphQLError('API key not found');
             }
-            apiKey.roles = roles;
-        }
-        if (permissions !== undefined) {
-            // Handle both empty array (to clear permissions) and populated array
-            apiKey.permissions = permissions;
-        }
-        await this.saveApiKey(apiKey);
-        return apiKey;
+            const apiKey = { ...existingKey };
+            if (name) {
+                apiKey.name = this.sanitizeName(name.trim());
+            }
+            if (description !== undefined) {
+                apiKey.description = description;
+            }
+            if (roles !== undefined) {
+                // Handle both empty array (to clear roles) and populated array
+                if (roles.some((role) => !ApiKeyService.validRoles.has(role))) {
+                    throw new GraphQLError('Invalid role specified');
+                }
+                apiKey.roles = roles;
+            }
+            if (permissions !== undefined) {
+                // Handle both empty array (to clear permissions) and populated array
+                apiKey.permissions = permissions;
+            }
+            await this.persistApiKey(apiKey);
+            return apiKey;
+        });
     }
 
     /**
