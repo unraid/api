@@ -110,9 +110,12 @@ describe('ApiKeyMutationsResolver', () => {
             await expect(resolver.create(input, admin)).rejects.toThrow();
         });
 
-        it('allows a delegated creator to grant an existing role and effective permission on a new key', async () => {
+        it.each([
+            { scenario: 'permissions only', roles: undefined },
+            { scenario: 'an existing role and explicit permission', roles: [Role.VIEWER] },
+        ])('allows a delegated creator to issue a new key with $scenario', async ({ roles }) => {
             const permissions = [{ resource: Resource.NOTIFICATIONS, actions: [AuthAction.READ_ANY] }];
-            const input = { name: 'Scoped key', roles: [Role.VIEWER], permissions };
+            const input = { name: 'Scoped key', roles, permissions };
             await authzService.addRoleForUser(delegatedUser.id, Role.VIEWER);
             await authzService.addPermissionForUser(
                 delegatedUser.id,
@@ -126,7 +129,12 @@ describe('ApiKeyMutationsResolver', () => {
 
             await expect(resolver.create(input, delegatedUser)).resolves.toEqual(mockApiKey);
 
-            expect(create).toHaveBeenCalledWith({ ...input, overwrite: false, allowExisting: false });
+            expect(create).toHaveBeenCalledWith({
+                ...input,
+                roles: roles ?? [],
+                overwrite: false,
+                allowExisting: false,
+            });
             expect(sync).not.toHaveBeenCalled();
         });
 
