@@ -226,6 +226,23 @@ describe('ApiKeyService', () => {
             expect(writeFile).toHaveBeenCalledOnce();
         });
 
+        it('rejects create-only requests while a saved key file is incomplete', async () => {
+            const input = { name: mockApiKey.name, roles: [Role.GUEST], allowExisting: false };
+            vi.mocked<(path: string) => Promise<string[]>>(readdir).mockResolvedValue(['saved.json']);
+            vi.mocked(readFile)
+                .mockResolvedValueOnce('')
+                .mockResolvedValueOnce(JSON.stringify(mockApiKey));
+
+            await expect(apiKeyService.create(input)).rejects.toThrow(
+                'Could not verify existing API key names'
+            );
+            await expect(apiKeyService.create(input)).rejects.toThrow(
+                'An API key with that name already exists'
+            );
+
+            expect(writeFile).not.toHaveBeenCalled();
+        });
+
         it('fails create-only requests when a saved key cannot be read and allows a later retry', async () => {
             const input = { name: 'Test key', roles: [Role.GUEST], allowExisting: false };
             const readDirectory = vi.mocked<(path: string) => Promise<string[]>>(readdir);

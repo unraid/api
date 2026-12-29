@@ -10,7 +10,6 @@ import { ensureDirSync } from 'fs-extra';
 import { GraphQLError } from 'graphql';
 import { v4 as uuidv4 } from 'uuid';
 
-import { AppError } from '@app/core/errors/app-error.js';
 import { resolveFileInDirectory } from '@app/core/utils/files/resolve-file-in-directory.js';
 import { environment } from '@app/environment.js';
 import { getters } from '@app/store/index.js';
@@ -260,6 +259,18 @@ export class ApiKeyService implements OnModuleInit {
             resolveFileInDirectory(this.basePath, `${apiKey.id}.json`);
             return apiKey;
         } catch (error) {
+            if (requireReadable) {
+                if (
+                    error instanceof Error &&
+                    'code' in error &&
+                    (error.code === 'ENOENT' || error.code === 'EISDIR')
+                ) {
+                    return null;
+                }
+                this.logger.warn(`Could not verify saved API key file: ${file}`);
+                throw new GraphQLError('Could not verify existing API key names');
+            }
+
             if (error instanceof SyntaxError) {
                 this.logger.error(`Corrupted key file: ${file}`);
                 return null;
@@ -268,17 +279,6 @@ export class ApiKeyService implements OnModuleInit {
             if (error instanceof ValidationError) {
                 this.logger.error(`Error validating API key file ${file}: ${error}`);
                 return null;
-            }
-
-            if (requireReadable && !(error instanceof AppError) && !(error instanceof TypeError)) {
-                if (
-                    error instanceof Error &&
-                    'code' in error &&
-                    ['ENOENT', 'EISDIR'].includes(String(error.code))
-                ) {
-                    return null;
-                }
-                throw error;
             }
 
             this.logger.warn(`Error reading API key file ${file}: ${error}`);
