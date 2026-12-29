@@ -61,7 +61,7 @@ describe('ApiKeyMutationsResolver', () => {
             };
 
             vi.spyOn(apiKeyService, 'create').mockResolvedValue(mockApiKey);
-            vi.spyOn(authService, 'syncApiKeyRoles').mockResolvedValue();
+            vi.spyOn(authService, 'refreshApiKeyAuthorization').mockResolvedValue(mockApiKey);
 
             const result = await resolver.create(input, admin);
 
@@ -74,7 +74,7 @@ describe('ApiKeyMutationsResolver', () => {
                 permissions: [],
                 allowExisting: true,
             });
-            expect(authService.syncApiKeyRoles).toHaveBeenCalledWith(mockApiKey.id, mockApiKey.roles);
+            expect(authService.refreshApiKeyAuthorization).toHaveBeenCalledWith(mockApiKey.id);
         });
 
         it('should throw if API key creation fails', async () => {
@@ -88,7 +88,7 @@ describe('ApiKeyMutationsResolver', () => {
             await expect(resolver.create(input, admin)).rejects.toThrow('Create failed');
         });
 
-        it('should throw if role synchronization fails', async () => {
+        it('returns the committed key if authorization refresh fails', async () => {
             const input: CreateApiKeyInput = {
                 name: 'Sync Fail API Key',
                 description: 'Should fail sync',
@@ -96,8 +96,10 @@ describe('ApiKeyMutationsResolver', () => {
                 permissions: [],
             };
             vi.spyOn(apiKeyService, 'create').mockResolvedValue(mockApiKey);
-            vi.spyOn(authService, 'syncApiKeyRoles').mockRejectedValue(new Error('Sync failed'));
-            await expect(resolver.create(input, admin)).rejects.toThrow('Sync failed');
+            vi.spyOn(authService, 'refreshApiKeyAuthorization').mockRejectedValue(
+                new Error('Sync failed')
+            );
+            await expect(resolver.create(input, admin)).resolves.toEqual(mockApiKey);
         });
 
         it('should throw if input validation fails (empty name)', async () => {
@@ -132,7 +134,10 @@ describe('ApiKeyMutationsResolver', () => {
                 restriction: 'a permission the caller lacks',
                 options: {
                     permissions: [
-                        { resource: Resource.NOTIFICATIONS, actions: [AuthAction.UPDATE_ANY] },
+                        {
+                            resource: Resource.NOTIFICATIONS,
+                            actions: [AuthAction.READ_ANY, AuthAction.UPDATE_ANY],
+                        },
                     ],
                 },
             },

@@ -45,7 +45,7 @@ import { upnpClient } from '@app/upnp/helpers.js';
         },
         {
             provide: API_KEY_SERVICE_TOKEN,
-            useClass: ApiKeyService,
+            useExisting: ApiKeyService,
         },
         {
             provide: SESSION_COOKIE_CONFIG,

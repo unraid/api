@@ -1,9 +1,10 @@
 import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import crypto from 'crypto';
-import { readdir, readFile, unlink, writeFile } from 'fs/promises';
+import { readdir, readFile, unlink } from 'fs/promises';
 
 import { AuthAction, Resource, Role } from '@unraid/shared/graphql.model.js';
 import { normalizeLegacyActions } from '@unraid/shared/util/permissions.js';
+import { writeFile } from 'atomically';
 import { watch } from 'chokidar';
 import { ValidationError } from 'class-validator';
 import { ensureDirSync } from 'fs-extra';
@@ -27,6 +28,7 @@ export class ApiKeyService implements OnModuleInit {
     protected readonly basePath: string;
     protected memoryApiKeys: Array<ApiKey> = [];
     private storageQueue: Promise<void> = Promise.resolve();
+    private reloadNeeded = false;
     private static readonly validRoles: Set<Role> = new Set(Object.values(Role));
 
     constructor() {
@@ -60,11 +62,16 @@ export class ApiKeyService implements OnModuleInit {
     }
 
     public async findAll(): Promise<ApiKey[]> {
-        return this.memoryApiKeys;
+        return this.enqueueStorageOperation(async () => this.memoryApiKeys);
     }
 
     private enqueueStorageOperation<T>(operation: () => Promise<T>): Promise<T> {
-        const result = this.storageQueue.then(operation);
+        const result = this.storageQueue.then(async () => {
+            if (this.reloadNeeded) {
+                await this.reloadFromDisk();
+            }
+            return operation();
+        });
         this.storageQueue = result.then(
             () => undefined,
             () => undefined
@@ -72,13 +79,19 @@ export class ApiKeyService implements OnModuleInit {
         return result;
     }
 
+    private async reloadFromDisk(): Promise<void> {
+        this.reloadNeeded = true;
+        this.memoryApiKeys = await this.loadAllFromDisk();
+        this.reloadNeeded = false;
+    }
+
     private setupWatch() {
         watch(this.basePath, { ignoreInitial: false }).on('all', async (_event, path) => {
             this.logger.debug(`API key changed: ${path}`);
+            const reload = this.storageQueue.then(() => this.reloadFromDisk());
+            this.storageQueue = reload.catch(() => undefined);
             try {
-                await this.enqueueStorageOperation(async () => {
-                    this.memoryApiKeys = await this.loadAllFromDisk();
-                });
+                await reload;
             } catch (error) {
                 this.logger.error('Failed to reload API keys', error);
             }
@@ -215,7 +228,7 @@ export class ApiKeyService implements OnModuleInit {
         });
 
         const apiKeys: ApiKey[] = [];
-        const jsonFiles = files.filter((file) => file.includes('.json'));
+        const jsonFiles = files.filter((file) => file.endsWith('.json'));
 
         for (const file of jsonFiles) {
             try {
@@ -289,6 +302,10 @@ export class ApiKeyService implements OnModuleInit {
         }
     }
 
+    public async findCurrentById(id: string): Promise<ApiKey | null> {
+        return this.enqueueStorageOperation(() => this.findById(id));
+    }
+
     public findByField(field: keyof ApiKey, value: string): ApiKey | null {
         if (!value) return null;
 
@@ -312,16 +329,16 @@ export class ApiKeyService implements OnModuleInit {
         return this.enqueueStorageOperation(() => this.persistApiKey(apiKey));
     }
 
-    public async setRole(id: string, role: Role, present: boolean): Promise<boolean | null> {
+    public async setRole(id: string, role: Role, present: boolean): Promise<boolean> {
         return this.enqueueStorageOperation(async () => {
             const apiKey = await this.findById(id);
             if (!apiKey) {
-                return null;
+                return false;
             }
 
             const currentRoles = apiKey.roles ?? [];
             if (present && currentRoles.includes(role)) {
-                return false;
+                return true;
             }
 
             const roles = present
@@ -348,7 +365,8 @@ export class ApiKeyService implements OnModuleInit {
 
             await writeFile(
                 resolveFileInDirectory(this.basePath, `${validatedApiKey.id}.json`),
-                JSON.stringify(sortedApiKey, null, 2)
+                JSON.stringify(sortedApiKey, null, 2),
+                { mode: 0o600 }
             );
 
             const existingIndex = this.memoryApiKeys.findIndex((key) => key.id === validatedApiKey.id);

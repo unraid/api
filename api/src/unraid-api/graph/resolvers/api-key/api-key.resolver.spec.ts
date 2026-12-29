@@ -58,21 +58,21 @@ describe('ApiKeyResolver', () => {
 
     describe('apiKey', () => {
         it('should return API key by id', async () => {
-            vi.spyOn(apiKeyService, 'findById').mockResolvedValue(mockApiKey);
+            vi.spyOn(apiKeyService, 'findCurrentById').mockResolvedValue(mockApiKey);
 
             const result = await resolver.apiKey(mockApiKey.id, admin);
 
             expect(result).toEqual(mockApiKey);
-            expect(apiKeyService.findById).toHaveBeenCalledWith(mockApiKey.id);
+            expect(apiKeyService.findCurrentById).toHaveBeenCalledWith(mockApiKey.id);
         });
 
         it('should return null if API key not found', async () => {
-            vi.spyOn(apiKeyService, 'findById').mockResolvedValue(null);
+            vi.spyOn(apiKeyService, 'findCurrentById').mockResolvedValue(null);
 
             const result = await resolver.apiKey('non-existent-id', admin);
 
             expect(result).toBeNull();
-            expect(apiKeyService.findById).toHaveBeenCalled();
+            expect(apiKeyService.findCurrentById).toHaveBeenCalled();
         });
     });
 
@@ -84,7 +84,7 @@ describe('ApiKeyResolver', () => {
             roles: [Role.VIEWER],
         };
         const findAll = vi.spyOn(apiKeyService, 'findAll');
-        const findById = vi.spyOn(apiKeyService, 'findById');
+        const findById = vi.spyOn(apiKeyService, 'findCurrentById');
 
         await expect(resolver.apiKeys(user)).rejects.toThrow(ForbiddenException);
         await expect(resolver.apiKey(mockApiKey.id, user)).rejects.toThrow(ForbiddenException);

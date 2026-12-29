@@ -42,7 +42,7 @@ export class ApiKeyMutationsResolver {
             overwrite: input.overwrite ?? false,
             ...creationPolicy,
         });
-        await this.authService.syncApiKeyRoles(apiKey.id, apiKey.roles);
+        await this.authService.refreshCommittedApiKeyAuthorization(apiKey.id);
         return apiKey;
     }
 
@@ -83,6 +83,9 @@ export class ApiKeyMutationsResolver {
     ): Promise<boolean> {
         this.authService.requireApiKeyAdministrator(user);
         await this.apiKeyService.deleteApiKeys(input.ids);
+        await Promise.all(
+            input.ids.map((id) => this.authService.refreshCommittedApiKeyAuthorization(id))
+        );
         return true;
     }
 
@@ -97,7 +100,7 @@ export class ApiKeyMutationsResolver {
     ): Promise<ApiKey> {
         this.authService.requireApiKeyAdministrator(user);
         const apiKey = await this.apiKeyService.update(input);
-        await this.authService.syncApiKeyRoles(apiKey.id, apiKey.roles);
+        await this.authService.refreshCommittedApiKeyAuthorization(apiKey.id);
         return apiKey;
     }
 }

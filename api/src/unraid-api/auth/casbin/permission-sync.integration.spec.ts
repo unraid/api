@@ -96,7 +96,10 @@ describe('Concurrent custom API key authorization', () => {
                 AuthService,
                 PermissionProbeResolver,
                 PrefixedID,
-                { provide: ApiKeyService, useValue: { findByKey: vi.fn(async () => key) } },
+                {
+                    provide: ApiKeyService,
+                    useValue: { findByKey: () => key, findCurrentById: async () => key },
+                },
                 { provide: CookieService, useValue: {} },
                 { provide: LocalSessionService, useValue: {} },
                 { provide: APP_GUARD, useClass: PermissionSyncGuard },

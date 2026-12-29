@@ -1,8 +1,9 @@
 import { Logger } from '@nestjs/common';
-import { readdir, readFile, unlink, writeFile } from 'fs/promises';
+import { readdir, readFile, unlink } from 'fs/promises';
 import { join } from 'path';
 
 import { AuthAction, Resource, Role } from '@unraid/shared/graphql.model.js';
+import { writeFile } from 'atomically';
 import { watch } from 'chokidar';
 import { ensureDir, ensureDirSync } from 'fs-extra';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -27,9 +28,10 @@ vi.mock('@app/store/index.js', () => ({
 vi.mock('fs/promises', async () => ({
     readdir: vi.fn().mockResolvedValue(['key1.json', 'key2.json', 'notakey.txt']),
     readFile: vi.fn(),
-    writeFile: vi.fn(),
     unlink: vi.fn(),
 }));
+
+vi.mock('atomically', () => ({ writeFile: vi.fn() }));
 
 vi.mock('chokidar', () => ({
     watch: vi.fn(),
@@ -271,6 +273,37 @@ describe('ApiKeyService', () => {
             await reload;
             await duplicate;
             expect(writeFile).not.toHaveBeenCalled();
+        });
+
+        it('rejects stale key reads and duplicate-name decisions until the disk can be read', async () => {
+            const finishReload = Promise.withResolvers<ApiKey[]>();
+            vi.spyOn(apiKeyService, 'loadAllFromDisk')
+                .mockResolvedValueOnce([mockApiKey])
+                .mockReturnValueOnce(finishReload.promise)
+                .mockRejectedValueOnce(new Error('Read failed'))
+                .mockRejectedValueOnce(new Error('Read failed'))
+                .mockResolvedValueOnce([mockApiKey]);
+            await apiKeyService.onModuleInit();
+
+            const callback = watchOn.mock.calls[0][1];
+            const reload = callback('change', 'key.json');
+            const currentKey = expect(apiKeyService.findCurrentById(mockApiKey.id)).rejects.toThrow();
+            const create = expect(
+                apiKeyService.create({
+                    name: mockApiKey.name,
+                    roles: [Role.GUEST],
+                    allowExisting: false,
+                })
+            ).rejects.toThrow();
+            finishReload.reject(new Error('Read failed'));
+
+            await reload;
+            await currentKey;
+            await create;
+            expect(writeFile).not.toHaveBeenCalled();
+
+            await callback('change', 'key.json');
+            await expect(apiKeyService.findCurrentById(mockApiKey.id)).resolves.toEqual(mockApiKey);
         });
     });
 
@@ -649,7 +682,7 @@ describe('ApiKeyService', () => {
         });
 
         it('should load and parse all JSON files', async () => {
-            const mockFiles = ['key1.json', 'key2.json', 'notakey.txt'];
+            const mockFiles = ['key1.json', 'key2.json', 'key.json.swap.tmp', 'notakey.txt'];
             const secondKey = { ...loadMockApiKey, id: 'second-id', key: 'second-key' };
 
             vi.mocked(readdir).mockResolvedValue(mockFiles as any);
@@ -660,6 +693,7 @@ describe('ApiKeyService', () => {
             const result = await apiKeyService.loadAllFromDisk();
 
             expect(result).toHaveLength(2);
+            expect(readFile).toHaveBeenCalledTimes(2);
             expect(result[0]).toEqual(loadMockApiKey);
             expect(result[1]).toEqual(secondKey);
             expect(readFile).toHaveBeenCalledTimes(2);
