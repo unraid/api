@@ -137,12 +137,14 @@ export class ApiKeyService implements OnModuleInit {
         roles,
         permissions,
         overwrite = false,
+        allowExisting = true,
     }: {
         name: string;
         description?: string;
         roles?: Role[];
         permissions?: Permission[] | AddPermissionInput[];
         overwrite?: boolean;
+        allowExisting?: boolean;
     }): Promise<ApiKey> {
         const trimmedName = name?.trim();
         const sanitizedName = this.sanitizeName(trimmedName);
@@ -160,6 +162,9 @@ export class ApiKeyService implements OnModuleInit {
         }
 
         const existingKey = this.findByField('name', sanitizedName);
+        if (existingKey && !allowExisting) {
+            throw new GraphQLError('An API key with that name already exists');
+        }
         if (!overwrite && existingKey) {
             return existingKey;
         }

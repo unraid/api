@@ -1,4 +1,4 @@
-import { Injectable, Logger, UnauthorizedException } from '@nestjs/common';
+import { ForbiddenException, Injectable, Logger, UnauthorizedException } from '@nestjs/common';
 import { timingSafeEqual } from 'node:crypto';
 
 import { AuthAction, Resource, Role } from '@unraid/shared/graphql.model.js';
@@ -12,9 +12,10 @@ import { AuthZService } from 'nest-authz';
 
 import { getters } from '@app/store/index.js';
 import { ApiKeyService } from '@app/unraid-api/auth/api-key.service.js';
+import { resolveSubjectFromUser } from '@app/unraid-api/auth/casbin/resolve-subject.util.js';
 import { CookieService } from '@app/unraid-api/auth/cookie.service.js';
 import { LocalSessionService } from '@app/unraid-api/auth/local-session.service.js';
-import { Permission } from '@app/unraid-api/graph/resolvers/api-key/api-key.model.js';
+import { CreateApiKeyInput, Permission } from '@app/unraid-api/graph/resolvers/api-key/api-key.model.js';
 import { UserAccount } from '@app/unraid-api/graph/user/user.model.js';
 import { FastifyRequest } from '@app/unraid-api/types/fastify.js';
 import { batchProcess, handleAuthError } from '@app/utils.js';
@@ -38,6 +39,45 @@ export class AuthService {
         private localSessionService: LocalSessionService,
         private authzService: AuthZService
     ) {}
+
+    private isApiKeyAdministrator(user: UserAccount): boolean {
+        return user?.roles?.includes(Role.ADMIN) ?? false;
+    }
+
+    requireApiKeyAdministrator(user: UserAccount): void {
+        if (!this.isApiKeyAdministrator(user)) {
+            throw new ForbiddenException('Administrator role required to manage existing API keys');
+        }
+    }
+
+    async authorizeApiKeyCreation(
+        user: UserAccount,
+        { roles = [], permissions = [], overwrite }: CreateApiKeyInput
+    ): Promise<{ allowExisting: boolean }> {
+        if (this.isApiKeyAdministrator(user)) {
+            return { allowExisting: true };
+        }
+
+        const subject = resolveSubjectFromUser(user);
+        if (
+            overwrite ||
+            roles?.some((role) => !user.roles?.includes(role)) ||
+            permissions?.some(({ resource }) => resource === Resource.API_KEY)
+        ) {
+            throw new ForbiddenException('Requested API key exceeds delegated authority');
+        }
+
+        const granted = await Promise.all(
+            (permissions ?? []).flatMap(({ resource, actions }) =>
+                actions.map((action) => this.authzService.enforce(subject, resource, action))
+            )
+        );
+        if (granted.includes(false)) {
+            throw new ForbiddenException('Requested API key exceeds delegated authority');
+        }
+
+        return { allowExisting: false };
+    }
 
     async validateApiKeyCasbin(apiKey: string): Promise<UserAccount> {
         try {

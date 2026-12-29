@@ -185,6 +185,22 @@ describe('ApiKeyService', () => {
 
             expect(saveSpy).not.toHaveBeenCalled();
         });
+
+        it('keeps an existing key unchanged when creation is restricted to new keys', async () => {
+            vi.spyOn(apiKeyService, 'findByField').mockReturnValue(mockApiKey);
+            const save = vi.spyOn(apiKeyService, 'saveApiKey');
+
+            await expect(
+                apiKeyService.create({
+                    name: ` ${mockApiKey.name} `,
+                    roles: [Role.GUEST],
+                    allowExisting: false,
+                })
+            ).rejects.toThrow('An API key with that name already exists');
+
+            expect(apiKeyService.findByField).toHaveBeenCalledWith('name', mockApiKey.name);
+            expect(save).not.toHaveBeenCalled();
+        });
     });
 
     describe('findAll', () => {

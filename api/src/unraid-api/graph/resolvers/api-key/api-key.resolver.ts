@@ -5,18 +5,25 @@ import { PrefixedID } from '@unraid/shared/prefixed-id-scalar.js';
 import { UsePermissions } from '@unraid/shared/use-permissions.directive.js';
 
 import { ApiKeyService } from '@app/unraid-api/auth/api-key.service.js';
+import { AuthService } from '@app/unraid-api/auth/auth.service.js';
+import { GraphqlUser } from '@app/unraid-api/auth/user.decorator.js';
 import { ApiKey, Permission } from '@app/unraid-api/graph/resolvers/api-key/api-key.model.js';
+import { UserAccount } from '@app/unraid-api/graph/user/user.model.js';
 
 @Resolver(() => ApiKey)
 export class ApiKeyResolver {
-    constructor(private apiKeyService: ApiKeyService) {}
+    constructor(
+        private apiKeyService: ApiKeyService,
+        private authService: AuthService
+    ) {}
 
     @Query(() => [ApiKey])
     @UsePermissions({
         action: AuthAction.READ_ANY,
         resource: Resource.API_KEY,
     })
-    async apiKeys(): Promise<ApiKey[]> {
+    async apiKeys(@GraphqlUser() user: UserAccount): Promise<ApiKey[]> {
+        this.authService.requireApiKeyAdministrator(user);
         return this.apiKeyService.findAll();
     }
 
@@ -27,8 +34,10 @@ export class ApiKeyResolver {
     })
     async apiKey(
         @Args('id', { type: () => PrefixedID })
-        id: string
+        id: string,
+        @GraphqlUser() user: UserAccount
     ): Promise<ApiKey | null> {
+        this.authService.requireApiKeyAdministrator(user);
         return this.apiKeyService.findById(id);
     }
 
