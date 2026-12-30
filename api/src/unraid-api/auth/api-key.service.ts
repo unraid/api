@@ -26,7 +26,6 @@ export class ApiKeyService implements OnModuleInit {
     private readonly logger = new Logger(ApiKeyService.name);
     protected readonly basePath: string;
     protected memoryApiKeys: Array<ApiKey> = [];
-    private creationQueue: Promise<void> = Promise.resolve();
     private static readonly validRoles: Set<Role> = new Set(Object.values(Role));
 
     constructor() {
@@ -138,14 +137,12 @@ export class ApiKeyService implements OnModuleInit {
         roles,
         permissions,
         overwrite = false,
-        allowExisting = true,
     }: {
         name: string;
         description?: string;
         roles?: Role[];
         permissions?: Permission[] | AddPermissionInput[];
         overwrite?: boolean;
-        allowExisting?: boolean;
     }): Promise<ApiKey> {
         const trimmedName = name?.trim();
         const sanitizedName = this.sanitizeName(trimmedName);
@@ -162,45 +159,31 @@ export class ApiKeyService implements OnModuleInit {
             throw new GraphQLError('Invalid role specified');
         }
 
-        const creation = this.creationQueue.then(async () => {
-            const existingKey = allowExisting
-                ? this.findByField('name', sanitizedName)
-                : (await this.loadAllFromDisk({ requireReadable: true })).find(
-                      (key) => key.name === sanitizedName
-                  );
-            if (existingKey && !allowExisting) {
-                throw new GraphQLError('An API key with that name already exists');
-            }
-            if (!overwrite && existingKey) {
-                return existingKey;
-            }
-            const apiKey: Partial<ApiKey> = {
-                id: uuidv4(),
-                key: this.generateApiKey(),
-                name: sanitizedName,
-                ...(existingKey ?? {}),
-            };
+        const existingKey = this.findByField('name', sanitizedName);
+        if (!overwrite && existingKey) {
+            return existingKey;
+        }
+        const apiKey: Partial<ApiKey> = {
+            id: uuidv4(),
+            key: this.generateApiKey(),
+            name: sanitizedName,
+            ...(existingKey ?? {}),
+        };
 
-            apiKey.description = description;
-            apiKey.roles = roles ?? [];
-            apiKey.permissions = permissions ?? [];
-            // Update createdAt date
-            apiKey.createdAt = new Date().toISOString();
+        apiKey.description = description;
+        apiKey.roles = roles ?? [];
+        apiKey.permissions = permissions ?? [];
+        // Update createdAt date
+        apiKey.createdAt = new Date().toISOString();
 
-            await this.saveApiKey(apiKey as ApiKey);
+        await this.saveApiKey(apiKey as ApiKey);
 
-            return apiKey as ApiKey;
-        });
-        this.creationQueue = creation.then(
-            () => undefined,
-            () => undefined
-        );
-        return creation;
+        return apiKey as ApiKey;
     }
 
-    async loadAllFromDisk({ requireReadable = false } = {}): Promise<ApiKey[]> {
+    async loadAllFromDisk(): Promise<ApiKey[]> {
         const files = await readdir(this.basePath).catch((error) => {
-            if (!requireReadable && error.code === 'ENOENT') {
+            if (error.code === 'ENOENT') {
                 // Directory doesn't exist, which means no API keys have been created yet
                 this.logger.error(`API key directory does not exist: ${this.basePath}`);
                 return [];
@@ -214,15 +197,12 @@ export class ApiKeyService implements OnModuleInit {
 
         for (const file of jsonFiles) {
             try {
-                const apiKey = await this.loadApiKeyFile(file, requireReadable);
+                const apiKey = await this.loadApiKeyFile(file);
 
                 if (apiKey) {
                     apiKeys.push(apiKey);
                 }
             } catch (err) {
-                if (requireReadable) {
-                    throw err;
-                }
                 this.logger.error(`Error loading API key from file ${file}: ${err}`);
             }
         }
@@ -235,7 +215,7 @@ export class ApiKeyService implements OnModuleInit {
      * @param file The file to load
      * @returns The API key with secret
      */
-    private async loadApiKeyFile(file: string, requireReadable = false): Promise<ApiKey | null> {
+    private async loadApiKeyFile(file: string): Promise<ApiKey | null> {
         try {
             const content = await readFile(resolveFileInDirectory(this.basePath, file), 'utf8');
 
@@ -259,18 +239,6 @@ export class ApiKeyService implements OnModuleInit {
             resolveFileInDirectory(this.basePath, `${apiKey.id}.json`);
             return apiKey;
         } catch (error) {
-            if (requireReadable) {
-                if (
-                    error instanceof Error &&
-                    'code' in error &&
-                    (error.code === 'ENOENT' || error.code === 'EISDIR')
-                ) {
-                    return null;
-                }
-                this.logger.warn(`Could not verify saved API key file: ${file}`);
-                throw new GraphQLError('Could not verify existing API key names');
-            }
-
             if (error instanceof SyntaxError) {
                 this.logger.error(`Corrupted key file: ${file}`);
                 return null;

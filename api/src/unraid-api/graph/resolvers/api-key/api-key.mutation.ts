@@ -5,7 +5,6 @@ import { UsePermissions } from '@unraid/shared/use-permissions.directive.js';
 
 import { ApiKeyService } from '@app/unraid-api/auth/api-key.service.js';
 import { AuthService } from '@app/unraid-api/auth/auth.service.js';
-import { GraphqlUser } from '@app/unraid-api/auth/user.decorator.js';
 import {
     AddRoleForApiKeyInput,
     ApiKey,
@@ -15,7 +14,6 @@ import {
     UpdateApiKeyInput,
 } from '@app/unraid-api/graph/resolvers/api-key/api-key.model.js';
 import { ApiKeyMutations } from '@app/unraid-api/graph/resolvers/mutation/mutation.model.js';
-import { UserAccount } from '@app/unraid-api/graph/user/user.model.js';
 
 @Resolver(() => ApiKeyMutations)
 export class ApiKeyMutationsResolver {
@@ -29,22 +27,15 @@ export class ApiKeyMutationsResolver {
         resource: Resource.API_KEY,
     })
     @ResolveField(() => ApiKey, { description: 'Create an API key' })
-    async create(
-        @Args('input') input: CreateApiKeyInput,
-        @GraphqlUser() user: UserAccount
-    ): Promise<ApiKey> {
-        const creationPolicy = await this.authService.authorizeApiKeyCreation(user, input);
+    async create(@Args('input') input: CreateApiKeyInput): Promise<ApiKey> {
         const apiKey = await this.apiKeyService.create({
             name: input.name,
             description: input.description ?? undefined,
             roles: input.roles ?? [],
             permissions: input.permissions ?? [],
             overwrite: input.overwrite ?? false,
-            ...creationPolicy,
         });
-        if (creationPolicy.allowExisting) {
-            await this.authService.syncApiKeyRoles(apiKey.id, apiKey.roles);
-        }
+        await this.authService.syncApiKeyRoles(apiKey.id, apiKey.roles);
         return apiKey;
     }
 
@@ -53,11 +44,7 @@ export class ApiKeyMutationsResolver {
         resource: Resource.API_KEY,
     })
     @ResolveField(() => Boolean, { description: 'Add a role to an API key' })
-    async addRole(
-        @Args('input') input: AddRoleForApiKeyInput,
-        @GraphqlUser() user: UserAccount
-    ): Promise<boolean> {
-        this.authService.requireApiKeyAdministrator(user);
+    async addRole(@Args('input') input: AddRoleForApiKeyInput): Promise<boolean> {
         return this.authService.addRoleToApiKey(input.apiKeyId, Role[input.role]);
     }
 
@@ -66,11 +53,7 @@ export class ApiKeyMutationsResolver {
         resource: Resource.API_KEY,
     })
     @ResolveField(() => Boolean, { description: 'Remove a role from an API key' })
-    async removeRole(
-        @Args('input') input: RemoveRoleFromApiKeyInput,
-        @GraphqlUser() user: UserAccount
-    ): Promise<boolean> {
-        this.authService.requireApiKeyAdministrator(user);
+    async removeRole(@Args('input') input: RemoveRoleFromApiKeyInput): Promise<boolean> {
         return this.authService.removeRoleFromApiKey(input.apiKeyId, Role[input.role]);
     }
 
@@ -79,11 +62,7 @@ export class ApiKeyMutationsResolver {
         resource: Resource.API_KEY,
     })
     @ResolveField(() => Boolean, { description: 'Delete one or more API keys' })
-    async delete(
-        @Args('input') input: DeleteApiKeyInput,
-        @GraphqlUser() user: UserAccount
-    ): Promise<boolean> {
-        this.authService.requireApiKeyAdministrator(user);
+    async delete(@Args('input') input: DeleteApiKeyInput): Promise<boolean> {
         await this.apiKeyService.deleteApiKeys(input.ids);
         return true;
     }
@@ -93,11 +72,7 @@ export class ApiKeyMutationsResolver {
         resource: Resource.API_KEY,
     })
     @ResolveField(() => ApiKey, { description: 'Update an API key' })
-    async update(
-        @Args('input') input: UpdateApiKeyInput,
-        @GraphqlUser() user: UserAccount
-    ): Promise<ApiKey> {
-        this.authService.requireApiKeyAdministrator(user);
+    async update(@Args('input') input: UpdateApiKeyInput): Promise<ApiKey> {
         const apiKey = await this.apiKeyService.update(input);
         await this.authService.syncApiKeyRoles(apiKey.id, apiKey.roles);
         return apiKey;

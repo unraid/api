@@ -131,6 +131,8 @@ export class ApiKeyFormService {
                     description: 'Quick add common permission sets',
                     enum: [
                         'none',
+                        'read_all',
+                        'update_all',
                         'docker_manager',
                         'vm_manager',
                         'monitoring',
@@ -267,6 +269,8 @@ export class ApiKeyFormService {
                     controlOptions: {
                         labels: {
                             none: '-- Select a preset --',
+                            read_all: 'Read All (Except API Keys)',
+                            update_all: 'Update All (Except API Keys)',
                             docker_manager: 'Docker Manager (Full Docker Control)',
                             vm_manager: 'VM Manager (Full VM Control)',
                             monitoring: 'Monitoring (Read-only System Info)',
@@ -295,9 +299,12 @@ export class ApiKeyFormService {
                                         labels: this.getAvailableResources().reduce(
                                             (acc, resource) => ({
                                                 ...acc,
-                                                [resource]: capitalCase(
-                                                    resource.toLowerCase().replace(/_/g, ' ')
-                                                ),
+                                                [resource]:
+                                                    resource === Resource.API_KEY
+                                                        ? 'API Key Management'
+                                                        : capitalCase(
+                                                              resource.toLowerCase().replace(/_/g, ' ')
+                                                          ),
                                             }),
                                             {}
                                         ),
