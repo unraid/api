@@ -28,6 +28,7 @@ export class ParityService {
             const safeDate = Number.isNaN(parsedDate.getTime()) ? undefined : parsedDate;
             const durationNumber = Number(duration);
             const safeDuration = Number.isNaN(durationNumber) ? undefined : durationNumber;
+            const errorsNumber = Number.parseInt(errors, 10);
             return {
                 date: safeDate,
                 duration: safeDuration,
@@ -35,7 +36,7 @@ export class ParityService {
                 // use http 422 (unprocessable entity) as fallback to differentiate from unix error codes
                 // when status is not a number.
                 status: this.statusCodeToStatusEnum(toNumberAlways(status, 422)),
-                errors: Number.parseInt(errors, 10),
+                errors: Number.isNaN(errorsNumber) ? undefined : errorsNumber,
             };
         });
     }
