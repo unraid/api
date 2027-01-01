@@ -138,4 +138,22 @@ describe('ParityService', () => {
             ).rejects.toThrowError(/emhttpd unavailable/);
         });
     });
+
+    describe('getParityHistory', () => {
+        it('returns no errors value for a record with an empty errors field (#2138)', async () => {
+            vi.mocked(readFile).mockResolvedValue(
+                Buffer.from(
+                    ['2024 Jan 01 00:00:00|3600|100 MB/s|0|0|', '1969 Dec 31 17:00:00|0|nan B/s||'].join(
+                        '\n'
+                    )
+                )
+            );
+
+            const history = await service.getParityHistory();
+
+            expect(history).toHaveLength(2);
+            expect(history[0].errors ?? null).toBeNull();
+            expect(history[1].errors).toBe(0);
+        });
+    });
 });
