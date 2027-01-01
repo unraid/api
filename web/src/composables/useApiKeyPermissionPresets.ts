@@ -1,16 +1,24 @@
-import type { Resource } from '~/composables/gql/graphql.js';
-
-import { AuthAction } from '~/composables/gql/graphql.js';
+import { AuthAction, Resource } from '~/composables/gql/graphql.js';
 
 export interface PermissionPreset {
   resources: Resource[];
   actions: AuthAction[];
 }
 
+const bulkResources = Object.values(Resource).filter((resource) => resource !== Resource.API_KEY);
+
 /**
  * Permission preset definitions matching the backend form schema
  */
 export const PERMISSION_PRESETS: Record<string, PermissionPreset> = {
+  read_all: {
+    resources: bulkResources,
+    actions: [AuthAction.READ_ANY],
+  },
+  update_all: {
+    resources: bulkResources,
+    actions: [AuthAction.UPDATE_ANY],
+  },
   docker_manager: {
     resources: ['DOCKER' as Resource],
     actions: [AuthAction.CREATE_ANY, AuthAction.READ_ANY, AuthAction.UPDATE_ANY, AuthAction.DELETE_ANY],
@@ -57,8 +65,8 @@ export function useApiKeyPermissionPresets() {
     return [
       ...existingPermissions,
       {
-        resources: preset.resources,
-        actions: preset.actions,
+        resources: [...preset.resources],
+        actions: [...preset.actions],
       },
     ];
   };
@@ -75,6 +83,8 @@ export function useApiKeyPermissionPresets() {
    */
   const getPresetLabel = (presetId: string): string => {
     const labels: Record<string, string> = {
+      read_all: 'Read All (Except API Keys)',
+      update_all: 'Update All (Except API Keys)',
       docker_manager: 'Docker Manager',
       vm_manager: 'VM Manager',
       monitoring: 'Monitoring (Read Only)',

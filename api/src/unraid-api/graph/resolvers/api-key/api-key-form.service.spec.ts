@@ -13,6 +13,14 @@ describe('ApiKeyFormService', () => {
         service = new ApiKeyFormService();
     });
 
+    it('offers the bulk presets and allows manual API key management in the creation form', () => {
+        const { dataSchema } = service.getApiKeyCreationFormSchema();
+        const { permissionPresets, customPermissions } = dataSchema.properties;
+
+        expect(permissionPresets.enum).toEqual(expect.arrayContaining(['read_all', 'update_all']));
+        expect(customPermissions.items.properties.resources.items.enum).toContain(Resource.API_KEY);
+    });
+
     describe('convertFormDataToPermissions', () => {
         describe('basic functionality', () => {
             it('should merge roles and custom permissions', () => {
